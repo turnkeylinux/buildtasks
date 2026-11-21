@@ -48,6 +48,9 @@ sudo tklpatch-apply "$ROOTFS" library-19.0.5.tar.gz
 ```
 
 The release workflow generates the matching image identity and backup profile.
+Publish the profile and verify that the Hub serves it for the exact image
+identity before enabling launches. TKLBAM loads the profile during first boot
+before it saves the backup authorization.
 Check the security and kernel verification markers and boot representative
 images to verify the retained kernel. Verify the effective SSH setting and key and
 password access on representative booted images, including an incorrect
