@@ -1,0 +1,94 @@
+#!/usr/bin/python3
+"""Update the TurnKey SSH authentication limit in a 19.0.4 image."""
+from pathlib import Path
+import re
+import os
+import subprocess
+
+ROOT = Path('/')
+APT_AUTH = ['-o', 'APT::Get::AllowUnauthenticated=false',
+            '-o', 'Acquire::AllowInsecureRepositories=false',
+            '-o', 'Acquire::AllowDowngradeToInsecureRepositories=false']
+SECURITY_SOURCES = '/etc/apt/sources.list.d/security.sources.sources'
+SECURITY_APT = [*APT_AUTH, '-o', 'Dir::Etc::sourceparts=/dev/null',
+                '-o', 'Dir::Etc::sourcelist=' + SECURITY_SOURCES]
+APT_INSTALL = ['apt-get', '-y', '--no-remove', '--no-install-recommends', *APT_AUTH,
+               '-o', 'DPkg::Options::=--force-confdef', '-o', 'DPkg::Options::=--force-confold', 'install']
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def run(argv):
+    env = dict(os.environ, LC_ALL='C', DEBIAN_FRONTEND='noninteractive')
+    return subprocess.run(argv, check=True, text=True, capture_output=True, env=env).stdout.strip()
+
+
+def security_candidates():
+    listing = run(['apt', *SECURITY_APT, 'list', '--upgradable'])
+    targets = []
+    for line in listing.splitlines():
+        if line == 'Listing...':
+            continue
+        match = re.fullmatch(r'([a-z0-9.+-]+)/\S+ (\S+) (\S+) \[upgradable from: \S+\]', line)
+        require(match, 'unexpected APT security candidate: ' + line)
+        name, revision, architecture = match.groups()
+        if architecture != 'all':
+            name += ':' + architecture
+        targets.append(name + '=' + revision)
+    return targets
+
+
+def install_security_updates():
+    indexes = run(['apt-get', *SECURITY_APT, 'indextargets', '--format',
+                   '$(FILENAME) $(TRUSTED)', 'Created-By: Packages'])
+    require(indexes, 'no security package indexes')
+    for entry in indexes.splitlines():
+        filename, trusted = entry.rsplit(' ', 1)
+        index = ROOT / filename.lstrip('/')
+        require(trusted == 'yes' and index.is_file() and index.stat().st_size > 0,
+                'missing or unauthenticated security index: ' + filename)
+    targets = security_candidates()
+    if targets:
+        # Use the full signed sources here, so stable can supply dependencies.
+        run(APT_INSTALL + targets)
+    pending = security_candidates()
+    require(not pending, 'security upgrades still pending: ' + ', '.join(pending))
+    print(f'SECURITY_UPDATES_VERIFIED installed={len(targets)} pending=0')
+
+
+
+
+def update_ssh_auth_tries():
+    config = ROOT / 'etc/ssh/sshd_config.d/turnkey.conf'
+    if not config.is_file() or config.is_symlink():
+        raise ValueError('missing TurnKey SSH configuration')
+    content = config.read_text()
+    pattern = r'(?m)^([ \t]*MaxAuthTries[ \t]+)([36])([ \t]*(?:#.*)?)$'
+    matches = list(re.finditer(pattern, content, re.I))
+    if len(matches) != 1:
+        raise ValueError('unexpected TurnKey MaxAuthTries configuration')
+    updated = re.sub(pattern, lambda m: m.group(1) + '6' + m.group(3),
+                     content, count=1, flags=re.I | re.M)
+    if updated != content:
+        config.write_text(updated)
+    print('SSH_MAX_AUTH_TRIES_VERIFIED value=6')
+
+
+def apply():
+    require(subprocess.run(['/usr/sbin/policy-rc.d']).returncode == 101,
+            'caller must suppress service startup')
+    sources = (ROOT / SECURITY_SOURCES.lstrip('/')).read_text()
+    require(not re.search(r'(?im)^(?:Trusted|Allow-Insecure|Allow-Weak|Allow-Downgrade-To-Insecure)'
+                          r'\s*:\s*(?:yes|true|1|on)\s*$', sources),
+            'APT security signature override')
+    run(['apt-get', *APT_AUTH, '-o', 'APT::Update::Error-Mode=any', 'update'])
+    install_security_updates()
+    print(run(['bash', str(Path(__file__).with_name('clean-old-kernels'))]))
+    update_ssh_auth_tries()
+
+
+if __name__ == '__main__':
+    apply()

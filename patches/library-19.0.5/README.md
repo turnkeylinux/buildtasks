@@ -5,6 +5,12 @@ configuration from `MaxAuthTries 3` to `MaxAuthTries 6`, leaving the other
 settings intact. The patch also accepts an existing value of 6 and stops on
 other values so a custom setting is not silently replaced.
 
+The patch refreshes authenticated APT metadata, installs available Debian and
+TurnKey security updates and verifies that none remain pending. It then purges
+superseded kernel packages and verifies the selected kernel, initramfs and
+modules. Kernel-free image roots remain kernel-free. The caller provides
+working DNS, proc, dev, sys and run mounts and a `policy-rc.d` returning 101.
+
 The Inithooks update changes the Webmin login destination to the dashboard
 during Hub first boot. Other installations retain Backup and Migration as
 the default.
@@ -30,8 +36,8 @@ git archive --format=tar --prefix=library-19.0.5/ \
 sudo tklpatch-apply "$ROOTFS" library-19.0.5.tar.gz
 ```
 
-The release workflow also installs available signed Debian and TurnKey security
-updates, removes obsolete kernels where applicable, and generates the matching
-image identity and backup profile. Verify the effective SSH setting and key and
+The release workflow generates the matching image identity and backup profile.
+Check the security and kernel verification markers and boot representative
+images to verify the retained kernel. Verify the effective SSH setting and key and
 password access on representative booted images, including an incorrect
 password after two unaccepted keys. Account for the existing Fail2ban policy.

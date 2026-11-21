@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# Proxmox roots use the host kernel and normally contain no kernel packages.
+installed=$(dpkg-query -W -f='${Package}\t${db:Status-Status}\n' 'linux-image-*' 2>/dev/null || true)
+if ! grep -qE '^linux-image-[0-9][^[:space:]]*[[:space:]]+installed$' <<< "$installed"; then
+    shopt -s nullglob
+    leftovers=(/boot/vmlinuz-* /boot/initrd.img-* /lib/modules/*)
+    [[ ${#leftovers[@]} == 0 && ! -e /vmlinuz && ! -L /vmlinuz && ! -e /initrd.img && ! -L /initrd.img ]]
+    printf '%s\n' 'KERNEL_CLEANUP_VERIFIED retained=none removed=none'
+    exit 0
+fi
+
+# The image kernel is selected by its own boot links, not the build host.
+selected=$(readlink -f /vmlinuz)
+[[ $selected == /boot/vmlinuz-* && -s $selected ]]
+version=${selected#/boot/vmlinuz-}
+[[ $(readlink -f /initrd.img) == /boot/initrd.img-"$version" ]]
+[[ -s /boot/initrd.img-$version && -d /lib/modules/$version ]]
+package=linux-image-$version
+[[ $(dpkg-query -W -f='${db:Status-Status}' "$package") == installed ]]
+
+old_kernels=()
+while IFS=$'\t' read -r name status; do
+    [[ $status == installed && $name == linux-image-[0-9]* && $name != "$package" ]] || continue
+    old_kernels+=("$name")
+done < <(dpkg-query -W -f='${Package}\t${db:Status-Status}\n' 'linux-image-*')
+if ((${#old_kernels[@]})); then
+    apt-get -y purge "${old_kernels[@]}"
+fi
+[[ $(readlink -f /vmlinuz) == "$selected" ]]
+[[ -s $selected && -s /boot/initrd.img-$version && -d /lib/modules/$version ]]
+for obsolete in "${old_kernels[@]}"; do
+    old_version=${obsolete#linux-image-}
+    [[ ! -e /boot/vmlinuz-$old_version && ! -e /boot/initrd.img-$old_version ]]
+    [[ ! -d /lib/modules/$old_version ]]
+done
+shopt -s nullglob
+for artifact in /boot/vmlinuz-* /boot/initrd.img-* /lib/modules/*; do
+    case "$artifact" in
+        "/boot/vmlinuz-$version"|"/boot/initrd.img-$version"|"/lib/modules/$version") ;;
+        *) echo "Unexpected kernel artifact: $artifact" >&2; exit 1 ;;
+    esac
+done
+printf 'KERNEL_CLEANUP_VERIFIED retained=%s removed=%s\n' "$version" "${old_kernels[*]:-none}"
