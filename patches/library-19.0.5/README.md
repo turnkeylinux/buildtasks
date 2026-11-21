@@ -32,12 +32,17 @@ that Backup and Migration remains accessible from the menu. On a fresh
 installation outside the Hub, verify that Webmin still opens Backup and
 Migration after sign-in.
 
-On both installations, open **System → TurnKey** and verify Hub status,
-delivery of a test email and certificate setup with Let's Encrypt staging.
-Confirm that the certificate is served by the appliance and Webmin, and
-that the renewal preference survives a package upgrade. Open the Webmin
-terminal, follow the `sudo confconsole` tip and exit back to the original
-page.
+On both installations, open **System → Hub Services** to check Hub status,
+the Hub-managed hostname when DNS is enabled, and delivery of a test email.
+Open **Networking → Let's Encrypt** to test certificate setup with the
+staging service. Confirm that the server and Webmin serve the certificate
+and that the renewal preference survives a package upgrade.
+
+Check the logo on the login page and in the sidebar. Verify that a package
+upgrade replaces stock logos and preserves custom ones. Open the Webmin
+terminal, follow the `sudo confconsole` tip, and find **Let's Encrypt** between
+**Network adapters** and **Proxy settings** under **Networking**. Exit back
+to the original Webmin page.
 
 From a committed Buildtasks main revision, create and apply the archive:
 
