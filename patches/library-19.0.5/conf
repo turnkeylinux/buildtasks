@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Update the TurnKey SSH authentication limit in a 19.0.4 image."""
+"""Apply configuration changes to a pristine 19.0.4 image."""
 from pathlib import Path
 import re
 
@@ -22,5 +22,18 @@ def update_ssh_auth_tries():
     print('SSH_MAX_AUTH_TRIES_VERIFIED value=6')
 
 
+def restore_webmin_dashboard():
+    config = ROOT / 'etc/webmin/config'
+    if not config.exists():
+        return
+    if not config.is_file() or config.is_symlink():
+        raise ValueError('unexpected Webmin configuration')
+    content = config.read_text()
+    updated = re.sub(r'^gotomodule=tklbam\n', '', content, flags=re.M)
+    if updated != content:
+        config.write_text(updated)
+
+
 if __name__ == '__main__':
     update_ssh_auth_tries()
+    restore_webmin_dashboard()

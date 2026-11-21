@@ -5,6 +5,20 @@ configuration from `MaxAuthTries 3` to `MaxAuthTries 6`, leaving the other
 settings intact. The patch also accepts an existing value of 6 and stops on
 other values so a custom setting is not silently replaced.
 
+The patch also restores the Webmin dashboard as the login destination on
+images that default to Backup and Migration.
+
+Include these packages from the same Inithooks main revision in the 19.0.5
+build:
+
+* `inithooks` 2.3.11 or later
+* `turnkey-hub` at the matching version, on images that include it
+
+On a representative Hub launch, verify that TKLBAM initializes through the
+launch connection and that signing in to Webmin with a password opens the
+dashboard. Repeat the login with backup initialization unavailable and verify
+that Backup and Migration remains accessible from the menu.
+
 From a committed Buildtasks main revision, create and apply the archive:
 
 ```sh
