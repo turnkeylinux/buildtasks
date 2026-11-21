@@ -15,11 +15,15 @@ The Inithooks update changes the Webmin login destination to the dashboard
 during Hub first boot. Other installations retain Backup and Migration as
 the default.
 
-Include these packages from the same Inithooks main revision in the 19.0.5
-build:
+Include these packages in the 19.0.5 build. Use the matching builds for
+packages that share a source and record their source revisions and hashes
+in the release manifest.
 
 * `inithooks` 2.3.11 or later
 * `turnkey-hub` at the matching version, on images that include it
+* `confconsole` 2.2.8 or later
+* `webmin-tklbam` 1.2.8 or later and `webmin-turnkey` at the matching
+  version, on images that include Webmin and `turnkey-hub`
 
 On a representative Hub launch, verify that TKLBAM initializes through the
 launch connection and that signing in to Webmin with a password opens the
@@ -27,6 +31,13 @@ dashboard. Repeat the login with backup initialization unavailable and verify
 that Backup and Migration remains accessible from the menu. On a fresh
 installation outside the Hub, verify that Webmin still opens Backup and
 Migration after sign-in.
+
+On both installations, open **System → TurnKey** and verify Hub status,
+delivery of a test email and certificate setup with Let's Encrypt staging.
+Confirm that the certificate is served by the appliance and Webmin, and
+that the renewal preference survives a package upgrade. Open the Webmin
+terminal, follow the `sudo confconsole` tip and exit back to the original
+page.
 
 From a committed Buildtasks main revision, create and apply the archive:
 
