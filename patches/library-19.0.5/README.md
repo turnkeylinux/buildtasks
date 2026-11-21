@@ -34,13 +34,13 @@ Migration after sign-in.
 
 On both installations, open **System → Hub Services** to check Hub status,
 the Hub-managed hostname when DNS is enabled, and delivery of a test email.
-Open **Networking → Let's Encrypt** to test certificate setup with the
+Open **Networking → Free HTTPS certificate** to test certificate setup with the
 staging service. Confirm that the server and Webmin serve the certificate
 and that the renewal preference survives a package upgrade.
 
 Check the logo on the login page and in the sidebar. Verify that a package
 upgrade replaces stock logos and preserves custom ones. Open the Webmin
-terminal, follow the `sudo confconsole` tip, and find **Let's Encrypt** between
+terminal, follow the `sudo confconsole` tip, and find **Free HTTPS certificate** between
 **Network adapters** and **Proxy settings** under **Networking**. Exit back
 to the original Webmin page.
 
