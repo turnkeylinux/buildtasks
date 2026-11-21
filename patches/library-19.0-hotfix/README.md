@@ -1,5 +1,8 @@
 # Shared 19.0 maintenance patch
 
+The [19.0.4 release patch](../library-19.0.4) preserves the frozen payload and
+documents how it was applied to published 19.0.3 images.
+
 Apply this standard TKLPatch to a pristine, mounted Debian 13 amd64 TurnKey 19.0 root. For 19.0.4, resolve the shared package candidates once from the signed Debian and TurnKey APT repositories. Keep the resulting archive and JSON receipt for all formats and retries in that batch. The committed `conf/packages.json` preserves the historical 19.0.3 inputs.
 
 On a Debian 13 preparation system, use the normal image's APT source and preference directories and their trusted keyrings. Assemble the patch from the selected committed Buildtasks main revision:
