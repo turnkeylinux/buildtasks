@@ -1,0 +1,26 @@
+#!/usr/bin/python3
+"""Update the TurnKey SSH authentication limit in a 19.0.4 image."""
+from pathlib import Path
+import re
+
+ROOT = Path('/')
+
+
+def update_ssh_auth_tries():
+    config = ROOT / 'etc/ssh/sshd_config.d/turnkey.conf'
+    if not config.is_file() or config.is_symlink():
+        raise ValueError('missing TurnKey SSH configuration')
+    content = config.read_text()
+    pattern = r'(?m)^([ \t]*MaxAuthTries[ \t]+)([36])([ \t]*(?:#.*)?)$'
+    matches = list(re.finditer(pattern, content, re.I))
+    if len(matches) != 1:
+        raise ValueError('unexpected TurnKey MaxAuthTries configuration')
+    updated = re.sub(pattern, lambda m: m.group(1) + '6' + m.group(3),
+                     content, count=1, flags=re.I | re.M)
+    if updated != content:
+        config.write_text(updated)
+    print('SSH_MAX_AUTH_TRIES_VERIFIED value=6')
+
+
+if __name__ == '__main__':
+    update_ssh_auth_tries()

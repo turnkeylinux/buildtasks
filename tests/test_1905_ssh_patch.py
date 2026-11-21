@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader(
-    'hotfix_1905', str(ROOT / 'patches/library-19.0.5/conf/post-overlay'))
+    'hotfix_1905', str(ROOT / 'patches/library-19.0.5/conf'))
 patch = loader.load_module()
 
 
