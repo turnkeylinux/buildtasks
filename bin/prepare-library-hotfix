@@ -59,6 +59,7 @@ def resolve(sources, preferences):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--revision', default='main')
+    parser.add_argument('--patch', choices=('library-19.0-hotfix', 'library-19.0.5'), default='library-19.0-hotfix')
     parser.add_argument('--sources', required=True, type=Path)
     parser.add_argument('--preferences', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
@@ -70,7 +71,7 @@ def main():
     revision = subprocess.check_output(
         ['git', '-C', str(ROOT), 'rev-parse', '--verify', args.revision + '^{commit}'], text=True).strip()
     subprocess.run(['git', '-C', str(ROOT), 'merge-base', '--is-ancestor', revision, 'refs/heads/main'], check=True)
-    raw = hotfix.committed_patch(ROOT, revision)
+    raw = hotfix.committed_patch(ROOT, revision, args.patch)
     pins = resolve(args.sources.resolve(), args.preferences.resolve())
     patch = hotfix.patch_with_resolved_packages(raw, pins)
     with args.output.open('xb') as out:

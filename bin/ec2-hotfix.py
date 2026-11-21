@@ -18,11 +18,11 @@ FLOORS = {'hubdns', 'hubclient', 'webmin', 'sudo'}
 PIN_PATH = 'library-19.0-hotfix/conf/packages.json'
 
 
-def committed_patch(repo, revision):
+def committed_patch(repo, revision, patch_name="library-19.0-hotfix"):
     git = ['git', '-C', str(repo)]
     epoch = subprocess.check_output([*git, 'show', '-s', '--format=%ct', revision]).decode().strip()
     return subprocess.check_output([*git, 'archive', '--format=tar', '--mtime=@' + epoch,
-        '--prefix=library-19.0-hotfix/', revision + ':patches/library-19.0-hotfix'])
+        '--prefix=library-19.0-hotfix/', revision + ':patches/' + patch_name])
 
 
 def patch_with_resolved_packages(raw, pins):
