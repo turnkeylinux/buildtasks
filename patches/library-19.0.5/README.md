@@ -15,7 +15,9 @@ The Inithooks update changes the Webmin login destination to the dashboard
 during Hub first boot. Other installations retain Backup and Migration as
 the default.
 
-Include these packages in the 19.0.5 build. Use the matching builds for
+The patch installs these packages from signed APT using
+[`conf/packages.json`](conf/packages.json). Stage the builds from each
+component's local `main` before applying the patch. Use matching builds for
 packages that share a source and record their source revisions and hashes
 in the release manifest.
 
@@ -24,6 +26,8 @@ in the release manifest.
 * `confconsole` 2.2.8 or later
 * `webmin-tklbam` 1.2.8 or later and `webmin-turnkey` at the matching
   version, on images that include Webmin and `turnkey-hub`
+
+The patch also updates either Webmin module if it is already installed.
 
 On a representative Hub launch, verify that TKLBAM initializes through the
 launch connection and that signing in to Webmin with a password opens the

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Update the TurnKey SSH authentication limit in a 19.0.4 image."""
+"""Apply the 19.0.5 maintenance updates to a 19.0.4 image."""
+import json
 from pathlib import Path
 import re
 import os
@@ -14,6 +15,7 @@ SECURITY_APT = [*APT_AUTH, '-o', 'Dir::Etc::sourceparts=/dev/null',
                 '-o', 'Dir::Etc::sourcelist=' + SECURITY_SOURCES]
 APT_INSTALL = ['apt-get', '-y', '--no-remove', '--no-install-recommends', *APT_AUTH,
                '-o', 'DPkg::Options::=--force-confdef', '-o', 'DPkg::Options::=--force-confold', 'install']
+HOTFIX_PACKAGES = Path(__file__).with_name('packages.json')
 
 
 def require(ok, message):
@@ -24,6 +26,31 @@ def require(ok, message):
 def run(argv):
     env = dict(os.environ, LC_ALL='C', DEBIAN_FRONTEND='noninteractive')
     return subprocess.run(argv, check=True, text=True, capture_output=True, env=env).stdout.strip()
+
+
+def installed_versions():
+    listing = run(['dpkg-query', '-W', '-f=${db:Status-Status}\t${Package}\t${Version}\n'])
+    prefix = 'installed\t'
+    return dict(line.removeprefix(prefix).split('\t', 1)
+                for line in listing.splitlines() if line.startswith(prefix))
+
+
+def install_hotfix_packages():
+    packages = json.loads(HOTFIX_PACKAGES.read_text())
+    installed = installed_versions()
+    targets = {name: rules['minimum_version'] for name, rules in packages.items()
+               if name in installed or all(dep in installed for dep in rules.get('when_present', []))}
+    run(APT_INSTALL + list(targets))
+
+    installed = installed_versions()
+    for name, minimum in targets.items():
+        version = installed.get(name)
+        require(version and subprocess.run(['dpkg', '--compare-versions', version, 'ge', minimum]).returncode == 0,
+                f'{name} {minimum} or later required, found {version or "not installed"}')
+    for first, second in [('inithooks', 'turnkey-hub'), ('webmin-tklbam', 'webmin-turnkey')]:
+        if first in targets and second in targets:
+            require(installed[first] == installed[second], f'package versions must match: {first}, {second}')
+    print('HOTFIX_PACKAGES_VERIFIED ' + ' '.join(name + '=' + installed[name] for name in targets))
 
 
 def security_candidates():
@@ -85,6 +112,7 @@ def apply():
                           r'\s*:\s*(?:yes|true|1|on)\s*$', sources),
             'APT security signature override')
     run(['apt-get', *APT_AUTH, '-o', 'APT::Update::Error-Mode=any', 'update'])
+    install_hotfix_packages()
     install_security_updates()
     print(run(['bash', str(Path(__file__).with_name('clean-old-kernels'))]))
     update_ssh_auth_tries()

@@ -1,0 +1,7 @@
+{
+  "inithooks": {"minimum_version": "2.3.11"},
+  "confconsole": {"minimum_version": "2.2.8"},
+  "turnkey-hub": {"minimum_version": "2.3.11", "when_present": ["turnkey-hub"]},
+  "webmin-tklbam": {"minimum_version": "1.2.8", "when_present": ["webmin", "turnkey-hub"]},
+  "webmin-turnkey": {"minimum_version": "1.2.8", "when_present": ["webmin", "turnkey-hub"]}
+}
