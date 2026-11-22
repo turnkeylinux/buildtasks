@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from botocore.exceptions import ClientError
+
 from test_ec2_refresh import ROOT, module
 
 
@@ -149,6 +151,34 @@ class RegionalSnapshotTest(unittest.TestCase):
             refresh.snapshot_local(self.item)
         self.assertEqual(refresh.ec2.describe_snapshots.call_count, 2)
 
+    def test_definitive_throttle_allows_snapshot_retry_in_same_batch(self):
+        refresh = self.refresh
+        refresh.ec2.describe_snapshots.return_value = {'Snapshots': []}
+        refresh.snapshot_ec2.create_snapshot.side_effect = [ClientError({
+            'Error': {'Code': 'RequestLimitExceeded'}, 'ResponseMetadata': {'HTTPStatusCode': 400},
+        }, 'CreateSnapshot'), {'SnapshotId': 'snap-dcba'}]
+        with self.assertRaisesRegex(ClientError, 'RequestLimitExceeded'):
+            refresh.snapshot_local(self.item)
+        proof = json.loads(self.proof.read_text())
+        self.assertEqual((proof['status'], proof['error_code']), ('REJECTED', 'RequestLimitExceeded'))
+        self.assertEqual(refresh.snapshot_local(self.item), 'snap-dcba')
+        self.assertEqual(refresh.snapshot_ec2.create_snapshot.call_count, 2)
+        self.assertEqual(refresh.ec2.describe_snapshots.call_count, 2)
+        self.assertEqual(json.loads(self.proof.read_text())['status'], 'CREATED')
+
+    def test_unclassified_error_leaves_snapshot_intent_pending(self):
+        refresh = self.refresh
+        refresh.ec2.describe_snapshots.return_value = {'Snapshots': []}
+        refresh.snapshot_ec2.create_snapshot.side_effect = ClientError({
+            'Error': {'Code': 'InternalError'}, 'ResponseMetadata': {'HTTPStatusCode': 500},
+        }, 'CreateSnapshot')
+        with self.assertRaisesRegex(ClientError, 'InternalError'):
+            refresh.snapshot_local(self.item)
+        self.assertEqual(json.loads(self.proof.read_text())['status'], 'REQUESTED')
+        with patch.object(module, 'wait_until', side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            refresh.snapshot_local(self.item)
+        refresh.snapshot_ec2.create_snapshot.assert_called_once()
+
     def test_register_recovers_exact_private_ami_only(self):
         refresh = self.refresh
         image = {**self.ami, 'ImageId': 'ami-dcba', 'Name': 'turnkey-core-19.0.5.19-hotfix-r1',
@@ -171,6 +201,30 @@ class RegionalSnapshotTest(unittest.TestCase):
                                                             {'LaunchPermissions': [grant]}]
         proof = refresh.verify_regional_launch_grants({**self.item, 'ami': 'ami-dcba'})
         self.assertEqual(proof['preserved_grant_count'], 1)
+        refresh.ec2.modify_image_attribute.assert_called_once_with(ImageId='ami-dcba', LaunchPermission={'Add': [grant]})
+
+    def test_launch_permissions_reject_unexpected_principals_before_changes(self):
+        refresh = self.refresh
+        grant = {'UserId': '012345678901'}
+        for unexpected in ({'UserId': '123456789012'},
+                           {'OrganizationArn': 'arn:aws:organizations::123456789012:organization/o-test'},
+                           {'OrganizationalUnitArn': 'arn:aws:organizations::123456789012:ou/o-test/ou-test-unit'},
+                           {'Group': 'all'}):
+            with self.subTest(unexpected=unexpected):
+                refresh.ec2.describe_image_attribute.side_effect = [
+                    {'LaunchPermissions': [grant]}, {'LaunchPermissions': [unexpected]}]
+                with self.assertRaisesRegex(ValueError, 'unexpected private launch grants|must be private'):
+                    refresh.verify_regional_launch_grants({**self.item, 'ami': 'ami-dcba'})
+                refresh.ec2.modify_image_attribute.assert_not_called()
+
+    def test_launch_permissions_reject_unexpected_principals_at_readback(self):
+        refresh = self.refresh
+        grant, unexpected = {'UserId': '012345678901'}, {'UserId': '123456789012'}
+        refresh.ec2.describe_image_attribute.side_effect = [{'LaunchPermissions': [grant]},
+                                                            {'LaunchPermissions': []},
+                                                            {'LaunchPermissions': [grant, unexpected]}]
+        with self.assertRaisesRegex(ValueError, 'unexpected private launch grants'):
+            refresh.verify_regional_launch_grants({**self.item, 'ami': 'ami-dcba'})
         refresh.ec2.modify_image_attribute.assert_called_once_with(ImageId='ami-dcba', LaunchPermission={'Add': [grant]})
 
     def test_profile_receipt_waits_and_checks_public_endpoint(self):

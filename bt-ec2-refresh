@@ -29,6 +29,9 @@ from botocore.exceptions import ClientError
 HERE = Path(__file__).resolve().parent
 CLOUDTASK_TIMEOUT_SECONDS = 900
 CLOUDTASK_LOCAL_GRACE_SECONDS = 100
+SNAPSHOT_REJECTION_CODES = {'RequestLimitExceeded', 'Client.RequestLimitExceeded', 'ThrottlingException',
+                            'ConcurrentSnapshotLimitExceeded', 'SnapshotLimitExceeded',
+                            'UnauthorizedOperation', 'Client.UnauthorizedOperation'}
 
 BOOT_SECURITY_CHECK = r'''
 grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded[.]$' /var/log/inithooks/secupdates.log
@@ -526,10 +529,15 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 raise ValueError('Snapshot differs from the verified regional volume or batch')
             return snapshot['SnapshotId']
 
-        if path.exists():
-            proof = json.loads(path.read_text())
+        proof = json.loads(path.read_text()) if path.exists() else None
+        if proof is not None:
             if any(proof.get(key) != value for key, value in binding.items()):
                 raise ValueError('Regional snapshot receipt differs from the patched volume')
+            status = proof.get('status')
+            if (status not in ('REQUESTED', 'CREATED', 'REJECTED') or
+                    (status == 'REJECTED' and proof.get('error_code') not in SNAPSHOT_REJECTION_CODES)):
+                raise ValueError('Unexpected regional snapshot receipt status')
+        if proof is not None and proof['status'] != 'REJECTED':
             snapshot = wait_until(find_snapshot, 120, 5)
             if proof.get('snapshot') not in (None, snapshot):
                 raise ValueError('Recovered snapshot differs from the regional snapshot receipt')
@@ -541,8 +549,15 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 # Persist the intent before requesting the snapshot. If the response is
                 # lost, recovery polls the scoped tags and never reissues the request.
                 save(path, dict(binding, status='REQUESTED'))
-                response = self.snapshot_ec2.create_snapshot(VolumeId=volume, Description=self.batch + ' ' + app,
-                    TagSpecifications=[{'ResourceType': 'snapshot', 'Tags': tags}])
+                try:
+                    response = self.snapshot_ec2.create_snapshot(VolumeId=volume, Description=self.batch + ' ' + app,
+                        TagSpecifications=[{'ResourceType': 'snapshot', 'Tags': tags}])
+                except ClientError as error:
+                    code = error.response['Error']['Code']
+                    http_status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode', 0)
+                    if 400 <= http_status < 500 and code in SNAPSHOT_REJECTION_CODES:
+                        save(path, dict(binding, status='REJECTED', error_code=code))
+                    raise
                 snapshot = response['SnapshotId']
         if not re.fullmatch(r'snap-[a-f0-9]+', snapshot) or snapshot == binding['source_snapshot']:
             raise ValueError('Invalid replacement snapshot')
@@ -628,11 +643,18 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             return {json.dumps(value, sort_keys=True): value for value in values}
 
         expected = grants(item['source_ami'])
-        current = grants(item['ami'])
+
+        def candidate_grants():
+            actual = grants(item['ami'])
+            if actual.keys() - expected.keys():
+                raise ValueError('Regional Hub candidate has unexpected private launch grants')
+            return actual
+
+        current = candidate_grants()
         missing = [expected[key] for key in sorted(expected.keys() - current.keys())]
         for start in range(0, len(missing), 80):
             self.ec2.modify_image_attribute(ImageId=item['ami'], LaunchPermission={'Add': missing[start:start + 80]})
-        wait_until(lambda: expected.keys() <= grants(item['ami']).keys(), 120, 5)
+        wait_until(lambda: expected.keys() == candidate_grants().keys(), 120, 5)
         return {'source_ami': item['source_ami'], 'ami': item['ami'],
                 'preserved_grant_count': len(expected),
                 'source_grants_sha256': hashlib.sha256('\n'.join(sorted(expected)).encode()).hexdigest()}

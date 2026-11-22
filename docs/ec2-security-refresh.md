@@ -167,8 +167,10 @@ The controller takes an EBS snapshot of the detached patched volume in the
 same region and retains the source, snapshot, registration, boot and launch
 permission evidence. If a snapshot response is lost, resume in the same
 batch with its retained `APP-local-snapshot.json`. The controller recovers the
-snapshot by volume and batch tags. Investigate an unresolved `REQUESTED`
-receipt before starting a new candidate.
+snapshot by volume and batch tags. A definitive EC2 rejection records
+`REJECTED` and allows a fresh request in the same batch after the issue clears.
+Investigate an unresolved `REQUESTED` receipt before starting a new candidate.
+The replacement's private launch permissions must match its source exactly.
 
 ## Cleanup
 
