@@ -8,6 +8,7 @@ import gzip
 import tarfile
 import concurrent.futures as futures
 import datetime
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -83,12 +84,15 @@ def verify_controller_source(manifest, path, *, boot_only=False):
             raise ValueError('Canonical generator differs from committed buildtasks source')
     patch = hotfix.asset_path(Path(path).resolve().parent, manifest['shared_patch'])
     revision = manifest['sources']['controller_main']
-    committed = hotfix.committed_patch(HERE, revision)
     actual = gzip.decompress(patch.read_bytes())
-    if manifest['release'] == '19.0.4':
-        with tarfile.open(fileobj=io.BytesIO(actual)) as archive:
-            pins = json.load(archive.extractfile(hotfix.PIN_PATH))
-        committed = hotfix.patch_with_resolved_packages(committed, pins)
+    if manifest['release'] == hotfix.REGIONAL_RELEASE:
+        committed = hotfix.release_patch_1905(HERE, revision, manifest['packages'])
+    else:
+        committed = hotfix.committed_patch(HERE, revision)
+        if manifest['release'] == '19.0.4':
+            with tarfile.open(fileobj=io.BytesIO(actual)) as archive:
+                pins = json.load(archive.extractfile(hotfix.PIN_PATH))
+            committed = hotfix.patch_with_resolved_packages(committed, pins)
     if actual != committed:
         raise ValueError('Shared TKLPatch differs from committed main')
     return executing
@@ -135,6 +139,48 @@ def ec2_client_token(value):
     return value if len(value) <= 64 else hashlib.sha256(value.encode('ascii')).hexdigest()
 
 
+def verify_regional_scope(manifest, channel, region):
+    if manifest and manifest['release'] == hotfix.REGIONAL_RELEASE:
+        if channel != 'hub' or manifest['region'] != region:
+            raise ValueError('19.0.5 requires a Hub batch in the manifest region')
+
+
+def root_snapshot(image):
+    root = image['RootDeviceName']
+    snapshots = [(mapping['DeviceName'], mapping['Ebs']['SnapshotId'])
+                 for mapping in image['BlockDeviceMappings'] if 'Ebs' in mapping]
+    if len(snapshots) != 1 or snapshots[0][0] != root:
+        raise ValueError('AMI must have exactly one EBS root snapshot')
+    return snapshots[0][1]
+
+
+def verify_hub_source(image, app, expected_snapshot, account):
+    tags = {tag['Key']: tag['Value'] for tag in image.get('Tags', [])}
+    if (image['OwnerId'] != account or image['State'] != 'available' or
+            image.get('Public') is not False or image['Architecture'] != 'x86_64' or
+            root_snapshot(image) != expected_snapshot or
+            tags.get('TurnKeyHubCatalog') != 'v19' or tags.get('Appliance') != app):
+        raise ValueError('Source AMI is outside the verified regional Hub inventory')
+
+
+def verify_regional_infrastructure(ec2, resources, instance_types):
+    subnet, = ec2.describe_subnets(SubnetIds=[resources['subnet']])['Subnets']
+    if (subnet['SubnetId'] != resources['subnet'] or subnet['State'] != 'available' or
+            not subnet['MapPublicIpOnLaunch'] or
+            not re.fullmatch(re.escape(resources['region']) + r'[a-z]', subnet['AvailabilityZone'])):
+        raise ValueError('Regional worker subnet must be available in-region and assign public IPs')
+    worker, = ec2.describe_images(ImageIds=[resources['worker_ami']], Owners=['self'])['Images']
+    if (worker['ImageId'] != resources['worker_ami'] or worker['OwnerId'] != resources['account'] or
+            worker['Architecture'] != 'x86_64' or worker['State'] != 'available'):
+        raise ValueError('Regional worker AMI must be available, x86-64 and publisher-owned')
+    offerings = ec2.describe_instance_type_offerings(LocationType='availability-zone', Filters=[
+        {'Name': 'instance-type', 'Values': sorted(instance_types)},
+        {'Name': 'location', 'Values': [subnet['AvailabilityZone']]}])['InstanceTypeOfferings']
+    if not instance_types <= {item['InstanceType'] for item in offerings if item['Location'] == subnet['AvailabilityZone']}:
+        raise ValueError('The regional worker or boot instance type is unavailable in the selected zone')
+    return subnet
+
+
 def save(path, data):
     tmp = path.with_suffix('.new')
     tmp.write_text(json.dumps(data, indent=2, default=str) + '\n')
@@ -169,6 +215,7 @@ class Refresh:
         manifest = self.resources.get('hotfix_manifest')
         self.hotfix_path = self.state / manifest if manifest else None
         self.hotfix = hotfix.load(self.hotfix_path) if manifest and not cleanup else None
+        verify_regional_scope(self.hotfix, self.channel, self.region)
         if args.action == 'boot-verify' and (self.channel != 'hub' or not self.hotfix or len(self.rows) != 1):
             raise ValueError('Boot verification requires one frozen Hub hotfix candidate')
         if args.workers is None:
@@ -184,7 +231,11 @@ class Refresh:
         session = boto3.Session(region_name=self.region)
         assert session.client('sts').get_caller_identity()['Account'] == self.resources['account']
         self.ec2 = session.client('ec2', config=Config(retries={'mode': 'adaptive', 'max_attempts': 10}, max_pool_connections=64))
-        self.ebs = session.client('ebs', config=Config(retries={'max_attempts': 5}, max_pool_connections=16))
+        if self.regional_hotfix():
+            # CreateSnapshot lacks a client token. Resume via the scoped receipt.
+            self.snapshot_ec2 = session.client('ec2', config=Config(retries={'total_max_attempts': 1}, max_pool_connections=16))
+        else:
+            self.ebs = session.client('ebs', config=Config(retries={'max_attempts': 5}, max_pool_connections=16))
         self.catalog = (session.client('marketplace-catalog', config=Config(
             retries={'mode': 'adaptive', 'max_attempts': 10}, max_pool_connections=32))
             if self.channel == 'marketplace' else None)
@@ -197,6 +248,9 @@ class Refresh:
 
     def log(self, app, message):
         print(datetime.datetime.now(datetime.timezone.utc).isoformat(), app, message, flush=True)
+
+    def regional_hotfix(self):
+        return (getattr(self, 'hotfix', None) or {}).get('release') == hotfix.REGIONAL_RELEASE
 
     def tags(self, app, lifecycle='disposable'):
         purpose = 'marketplace-hotfix' if getattr(self, 'hotfix', None) else 'marketplace-security-refresh'
@@ -339,6 +393,12 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 or hashlib.sha256(bodies[identity + '.tar.gz']).hexdigest() != receipt['profile_sha256']
                 or hashlib.sha256(bodies['packages.tsv']).hexdigest() != receipt['packages_sha256']):
             raise ValueError('Profile export binding differs')
+        if self.regional_hotfix():
+            frozen = self.hotfix['apps'][row['app']]
+            versions = hotfix.installed_1905_packages(self.hotfix['packages'], bodies['packages.tsv'].decode())
+            if (receipt.get('region') != self.region or receipt.get('source_snapshot') != frozen['source_snapshot']
+                    or receipt.get('installed_hotfix_packages') != versions):
+                raise ValueError('Regional profile export differs from the frozen source or exact packages')
         for name, body in bodies.items():
             target = output / name
             if target.exists() and target.read_bytes() != body:
@@ -356,13 +416,18 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         path = getattr(self.args, 'profile_publications', None)
         if not path or not Path(path).is_file():
             return False
-        receipt = json.loads(Path(path).read_text()).get(item['app'], {})
+        receipt = json.loads(Path(path).read_text()).get(item['app'])
+        if receipt is None:
+            return False
         expected = item['profile']
         if (receipt.get('identity') != expected['identity']
                 or receipt.get('profile_sha256') != expected['profile_sha256']
                 or receipt.get('public_readback_sha256') != expected['profile_sha256']
                 or not receipt.get('url', '').startswith('https://')):
             raise ValueError('Published profile receipt differs from pristine candidate')
+        if self.regional_hotfix() and receipt['url'] != (
+                'https://hub.turnkeylinux.org/api/backup/archive/?profile_id=' + expected['identity']):
+            raise ValueError('Regional profile receipt is for a different public endpoint')
         item['profile_publication_sha256'] = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
         return True
 
@@ -370,6 +435,13 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         app = row['app']
         path = self.state / (app + '-state.json')
         item = json.loads(path.read_text()) if path.exists() else dict(row)
+        if self.regional_hotfix():
+            frozen = self.hotfix['apps'][app]
+            expected = {'app': app, 'region': self.region, 'version': self.hotfix['release'],
+                        'technical_release': self.hotfix['technical_release'],
+                        **{key: frozen[key] for key in ('source_ami', 'source_snapshot', 'source_main')}}
+            if any(row.get(key) != value or item.get(key) != value for key, value in expected.items()):
+                raise ValueError('Regional candidate does not match the frozen app and source')
         if self.hotfix:
             if item.get('hotfix_manifest_sha256') and item['hotfix_manifest_sha256'] != hotfix.sha(self.hotfix_path):
                 raise ValueError('Candidate state belongs to different hotfix inputs')
@@ -393,6 +465,8 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             snapshot = next(entry['Ebs']['SnapshotId'] for entry in original['BlockDeviceMappings'] if entry['DeviceName'] == original['RootDeviceName'])
             if snapshot != frozen['source_snapshot']:
                 raise ValueError('Source snapshot differs from frozen hotfix input')
+            if self.regional_hotfix():
+                verify_hub_source(original, app, frozen['source_snapshot'], self.resources['account'])
         mappings = [x for x in original['BlockDeviceMappings'] if 'Ebs' in x]
         assert len(mappings) == 1 and mappings[0]['DeviceName'] == original['RootDeviceName']
         item['original'] = original
@@ -427,6 +501,54 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             save(path, item)
         return self.complete_patch(row, item, worker)
 
+    def snapshot_local(self, item):
+        """Create or recover one same-region snapshot from an unmounted volume."""
+        app, volume = item['app'], item['volume']
+        path = self.state / (app + '-local-snapshot.json')
+        binding = {'region': self.region, 'app': app, 'batch': self.batch,
+                   'source_ami': item['source_ami'], 'source_snapshot': root_snapshot(item['original']),
+                   'source_volume': volume, 'manifest_sha256': item['hotfix_manifest_sha256']}
+        tags = self.tags(app, 'release')
+        expected = {tag['Key']: tag['Value'] for tag in tags}
+
+        def find_snapshot():
+            filters = [{'Name': 'volume-id', 'Values': [volume]}]
+            filters += [{'Name': 'tag:' + key, 'Values': [value]} for key, value in expected.items()]
+            found = self.ec2.describe_snapshots(OwnerIds=['self'], Filters=filters)['Snapshots']
+            if len(found) > 1:
+                raise ValueError('Multiple snapshots match the regional snapshot intent')
+            if not found:
+                return None
+            snapshot = found[0]
+            actual = {tag['Key']: tag['Value'] for tag in snapshot.get('Tags', [])}
+            if (snapshot['VolumeId'] != volume or snapshot.get('OwnerId') != self.resources['account']
+                    or not expected.items() <= actual.items() or snapshot['State'] == 'error'):
+                raise ValueError('Snapshot differs from the verified regional volume or batch')
+            return snapshot['SnapshotId']
+
+        if path.exists():
+            proof = json.loads(path.read_text())
+            if any(proof.get(key) != value for key, value in binding.items()):
+                raise ValueError('Regional snapshot receipt differs from the patched volume')
+            snapshot = wait_until(find_snapshot, 120, 5)
+            if proof.get('snapshot') not in (None, snapshot):
+                raise ValueError('Recovered snapshot differs from the regional snapshot receipt')
+        else:
+            snapshot = find_snapshot()
+            if not snapshot:
+                if self.volume(volume)['State'] != 'available':
+                    raise ValueError('Regional snapshot requires a detached patched volume')
+                # Persist the intent before requesting the snapshot. If the response is
+                # lost, recovery polls the scoped tags and never reissues the request.
+                save(path, dict(binding, status='REQUESTED'))
+                response = self.snapshot_ec2.create_snapshot(VolumeId=volume, Description=self.batch + ' ' + app,
+                    TagSpecifications=[{'ResourceType': 'snapshot', 'Tags': tags}])
+                snapshot = response['SnapshotId']
+        if not re.fullmatch(r'snap-[a-f0-9]+', snapshot) or snapshot == binding['source_snapshot']:
+            raise ValueError('Invalid replacement snapshot')
+        save(path, dict(binding, status='CREATED', snapshot=snapshot))
+        return snapshot
+
     def complete_patch(self, row, item, worker):
         app, vid = item['app'], item['volume']
         path = self.state / (app + '-state.json')
@@ -435,6 +557,17 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             item['root_marker_sha256'] = item['profile']['root_marker_sha256']
             save(path, item)
         attached = self.volume(vid)['Attachments']
+        if self.regional_hotfix():
+            if any(entry['InstanceId'] != worker['id'] for entry in attached):
+                raise ValueError('Regional volume is attached to another worker')
+            if attached:
+                self.ec2.detach_volume(VolumeId=vid, InstanceId=worker['id'])
+            wait_until(lambda: self.volume(vid)['State'] == 'available', 120)
+            item['snapshot'] = self.snapshot_local(item)
+            item['status'] = 'SNAPSHOTTING'
+            save(path, item)
+            self.log(app, 'regional snapshot ' + item['snapshot'])
+            return item
         if not attached:
             self.ec2.attach_volume(VolumeId=vid, InstanceId=worker['id'], Device='/dev/sdf')
             wait_until(lambda: any(a['State'] == 'attached' for a in self.volume(vid)['Attachments']), 120)
@@ -450,6 +583,59 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         wait_until(lambda: self.volume(vid)['State'] == 'available', 120)
         self.log(app, 'snapshot ' + item['snapshot'])
         return item
+
+    def register_regional_ami(self, item, request):
+        """Recover registration by its unique regional name and exact snapshot."""
+        tags = self.tags(item['app'], 'release') + [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]
+        expected = {tag['Key']: tag['Value'] for tag in tags}
+        name = request['Name']
+
+        def registered():
+            found = self.ec2.describe_images(Owners=['self'], Filters=[{'Name': 'name', 'Values': [name]}])['Images']
+            if len(found) > 1:
+                raise ValueError('Multiple AMIs match the regional registration name')
+            if not found:
+                return None
+            image = found[0]
+            actual = {tag['Key']: tag['Value'] for tag in image.get('Tags', [])}
+            if (image['Name'] != name or image.get('OwnerId') != self.resources['account']
+                    or image.get('Public') is not False or image['State'] not in ('pending', 'available')
+                    or image['Architecture'] != request['Architecture']
+                    or image['RootDeviceName'] != request['RootDeviceName']
+                    or root_snapshot(image) != item['snapshot'] or not expected.items() <= actual.items()):
+                raise ValueError('Registered AMI is outside the exact regional candidate')
+            return image['ImageId']
+
+        existing = registered()
+        if existing:
+            return existing
+        try:
+            response = self.ec2.register_image(**request, TagSpecifications=[{'ResourceType': 'image', 'Tags': tags}])
+        except ClientError as error:
+            if error.response['Error']['Code'] != 'InvalidAMIName.Duplicate':
+                raise
+            return wait_until(registered, 120, 5)
+        actual = wait_until(registered, 120, 5)
+        if actual != response['ImageId']:
+            raise ValueError('Regional AMI readback differs from its registration')
+        return actual
+
+    def verify_regional_launch_grants(self, item):
+        def grants(ami):
+            values = self.ec2.describe_image_attribute(ImageId=ami, Attribute='launchPermission')['LaunchPermissions']
+            if any(value.get('Group') == 'all' for value in values):
+                raise ValueError('Regional Hub source and replacement must be private')
+            return {json.dumps(value, sort_keys=True): value for value in values}
+
+        expected = grants(item['source_ami'])
+        current = grants(item['ami'])
+        missing = [expected[key] for key in sorted(expected.keys() - current.keys())]
+        for start in range(0, len(missing), 80):
+            self.ec2.modify_image_attribute(ImageId=item['ami'], LaunchPermission={'Add': missing[start:start + 80]})
+        wait_until(lambda: expected.keys() <= grants(item['ami']).keys(), 120, 5)
+        return {'source_ami': item['source_ami'], 'ami': item['ami'],
+                'preserved_grant_count': len(expected),
+                'source_grants_sha256': hashlib.sha256('\n'.join(sorted(expected)).encode()).hexdigest()}
 
     def finish(self, item):
         app = item['app']; path = self.state / (app + '-state.json')
@@ -471,19 +657,34 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                                    'SnapshotId': item['snapshot'], 'VolumeType': 'gp3', 'VolumeSize': root['VolumeSize'],
                                    'DeleteOnTermination': True}}])
                 if original.get('BootMode'): request['BootMode'] = original['BootMode']
-                item['ami'] = self.ec2.register_image(**request)['ImageId']; save(path, item)
-                tags = self.tags(app, 'release')
-                if self.hotfix:
-                    tags.append({'Key': 'TurnKeyHubCatalog', 'Value': 'v19'})
-                self.ec2.create_tags(Resources=[item['ami']], Tags=tags)
+                if self.regional_hotfix():
+                    item['ami'] = self.register_regional_ami(item, request)
+                    save(path, item)
+                else:
+                    item['ami'] = self.ec2.register_image(**request)['ImageId']; save(path, item)
+                    tags = self.tags(app, 'release')
+                    if self.hotfix:
+                        tags.append({'Key': 'TurnKeyHubCatalog', 'Value': 'v19'})
+                    self.ec2.create_tags(Resources=[item['ami']], Tags=tags)
             if not item.get('volume_deleted'):
-                self.ec2.delete_volume(VolumeId=item['volume']); item['volume_deleted'] = True; save(path, item)
+                try:
+                    self.ec2.delete_volume(VolumeId=item['volume'])
+                except ClientError as error:
+                    if not self.regional_hotfix() or error.response['Error']['Code'] != 'InvalidVolume.NotFound':
+                        raise
+                item['volume_deleted'] = True
+                save(path, item)
             if self.hotfix and not self.profile_published(item):
                 item['status'] = 'PROFILE_PENDING_PUBLICATION'; save(path, item)
                 self.log(app, item['status']); return
             if not item.get('boot_verified'):
                 self.boot_test(item)
                 item['boot_verified'] = True; item['status'] = 'VERIFIED'; item.pop('error', None); save(path, item)
+            if self.regional_hotfix():
+                item['launch_grants'] = self.verify_regional_launch_grants(item)
+                item['status'] = 'VERIFIED'
+                item.pop('error', None)
+                save(path, item)
             if self.args.publish:
                 self.publish(item)
             self.log(app, item['status'])
@@ -527,10 +728,25 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             raise ValueError('Retained candidate requires the same verified public profile')
 
         ami, snapshot = item['ami'], item['snapshot']
-        sparse_state = json.loads((self.state / (app + '-sparse-snapshot.json')).read_text())
-        if (ami == source or snapshot == source_snapshot or sparse_state['snapshot'] != snapshot
-                or sparse_state['source_volume'] != item['volume'] or sparse_state['status'] != 'COMPLETION_REQUESTED'):
-            raise ValueError('Retained sparse snapshot does not match the staged candidate')
+        if self.regional_hotfix():
+            path = self.state / (app + '-local-snapshot.json')
+            proof = json.loads(path.read_text())
+            if (ami == source or snapshot == source_snapshot or
+                    any(proof.get(key) != value for key, value in {
+                        'app': app, 'batch': self.batch, 'region': self.region, 'source_volume': item['volume'],
+                        'source_ami': source, 'source_snapshot': source_snapshot, 'manifest_sha256': manifest_sha,
+                        'snapshot': snapshot, 'status': 'CREATED',
+                    }.items())):
+                raise ValueError('Retained regional snapshot does not match the staged candidate')
+            versions = hotfix.installed_1905_packages(self.hotfix['packages'], (profile_dir / 'packages.tsv').read_text())
+            if (profile.get('region') != self.region or profile.get('source_snapshot') != source_snapshot
+                    or profile.get('installed_hotfix_packages') != versions):
+                raise ValueError('Retained regional profile or exact package inventory differs')
+        else:
+            sparse_state = json.loads((self.state / (app + '-sparse-snapshot.json')).read_text())
+            if (ami == source or snapshot == source_snapshot or sparse_state['snapshot'] != snapshot
+                    or sparse_state['source_volume'] != item['volume'] or sparse_state['status'] != 'COMPLETION_REQUESTED'):
+                raise ValueError('Retained sparse snapshot does not match the staged candidate')
 
         images = {value['ImageId']: value for value in
                   self.ec2.describe_images(ImageIds=[source, ami], Owners=['self'])['Images']}
@@ -574,6 +790,8 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         self.verify_retained_boot_candidate(row, item)
         try:
             self.boot_test(item)
+            if self.regional_hotfix():
+                item['launch_grants'] = self.verify_regional_launch_grants(item)
         except Exception as exc:
             item.update(status='ERROR', error=str(exc))
             save(path, item)
@@ -590,7 +808,8 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         if not item.get('test_instance'):
             item['test_attempt'] = item.get('test_attempt', 0) + 1
             save(path, item)
-            r = self.ec2.run_instances(ImageId=item['ami'], InstanceType='m7i.large', MinCount=1, MaxCount=1,
+            instance_type = self.resources.get('boot_instance_type', 'm7i.large')
+            r = self.ec2.run_instances(ImageId=item['ami'], InstanceType=instance_type, MinCount=1, MaxCount=1,
                                       KeyName=self.resources['key_name'], SubnetId=self.resources['subnet'],
                                       SecurityGroupIds=[self.resources['security_group']],
                                       MetadataOptions={'HttpTokens': 'required'},
@@ -671,6 +890,10 @@ grep -qx 'permitrootlogin no' <<< "$root_ssh"
                 versions = {name: package['version'] for name, package in self.hotfix['packages'].items()}
                 if self.hotfix['release'] == '19.0.4':
                     versions.update(self.hotfix['minimum_packages'])
+                if self.regional_hotfix():
+                    versions = item['profile']['installed_hotfix_packages']
+                    script += "grep -qx 'maxauthtries 6' <<< \"$admin_ssh\"\n"
+                    script += "grep -qx 'maxauthtries 6' <<< \"$root_ssh\"\n"
                 for name, version in versions.items():
                     script += 'test "$(dpkg-query -W -f=\'${Version}\' ' + shlex.quote(name) + ')" = ' + shlex.quote(version) + '\n'
                 script += 'test "$(sha256sum /var/lib/turnkey-info/hotfix.json | cut -d\' \' -f1)" = ' + shlex.quote(item['root_marker_sha256']) + '\n' if item.get('root_marker_sha256') else ''
@@ -783,8 +1006,11 @@ grep -qx 'permitrootlogin no' <<< "$root_ssh"
                     self.log(row['app'], 'ERROR ' + str(exc))
                     # A failed patch may leave a volume attached. Unmounting runs
                     # in the guest EXIT trap; detach before assigning another job.
-                    if item.get('volume'):
-                        for attachment in self.volume(item['volume'])['Attachments']:
+                    if item.get('volume') and not (self.regional_hotfix() and item.get('volume_deleted')):
+                        attached = self.volume(item['volume'])['Attachments']
+                        if self.regional_hotfix() and any(att['InstanceId'] != worker['id'] for att in attached):
+                            raise ValueError('Failed regional volume is attached to another worker')
+                        for attachment in attached:
                             self.ec2.detach_volume(VolumeId=item['volume'], InstanceId=attachment['InstanceId'])
                         wait_until(lambda: self.volume(item['volume'])['State'] == 'available', 180)
                 finally: jobs.task_done()
@@ -792,7 +1018,12 @@ grep -qx 'permitrootlogin no' <<< "$root_ssh"
             list(pool.map(work, self.resources['workers'][self.args.worker_offset:][:min(len(rows), self.args.workers)]))
         for job in self.finish_jobs: job.result()
         self.finish_pool.shutdown()
-        failed = [row['app'] for row in rows if not json.loads((self.state / (row['app'] + '-state.json')).read_text()).get('boot_verified')]
+        failed = []
+        for row in rows:
+            item = json.loads((self.state / (row['app'] + '-state.json')).read_text())
+            if not item.get('boot_verified') or (self.regional_hotfix() and
+                    (item.get('status') != 'VERIFIED' or not item.get('launch_grants'))):
+                failed.append(row['app'])
         if failed:
             raise RuntimeError('Images did not pass verification: ' + ', '.join(failed))
 
@@ -901,6 +1132,8 @@ def prepare(args):
     manifest = hotfix.load(manifest_path) if manifest_path else None
     if hub and not manifest:
         raise ValueError('Hub prepare requires a frozen --hotfix-manifest')
+    verify_regional_scope(manifest, 'hub' if hub else 'marketplace', old['region'])
+    regional = bool(manifest and manifest['release'] == hotfix.REGIONAL_RELEASE)
     if getattr(args, 'workers', None) is None:
         args.workers = 1 if manifest else 12
     input_plan = Path(args.plan_file) if getattr(args, 'plan_file', None) else previous / 'plan.json'
@@ -913,6 +1146,9 @@ def prepare(args):
     inputs = selected_rows(json.loads(input_plan.read_text()), args.apps)
     if not inputs:
         raise ValueError('No selected input rows')
+    if regional and (len({row['app'] for row in inputs}) != len(inputs) or
+                     len({row['source_ami'] for row in inputs}) != len(inputs)):
+        raise ValueError('Regional plan has duplicate applications or source AMIs')
     if manifest:
         for row in inputs:
             frozen = manifest['apps'][row['app']]
@@ -927,6 +1163,26 @@ def prepare(args):
     assert session.client('sts').get_caller_identity()['Account'] == old['account']
     ec2 = session.client('ec2')
     catalog = None if hub else session.client('marketplace-catalog')
+    invocation_type = old.get('instance_type', 'm7i.large') if regional else 'm7i.large'
+    boot_type = old.get('boot_instance_type', invocation_type)
+    subnet = None
+    if regional:
+        instance_types = {invocation_type, boot_type}
+        if not all(re.fullmatch(r'[a-z][a-z0-9-]+\.[a-z0-9-]+', value) for value in instance_types):
+            raise ValueError('Invalid regional worker or boot instance type')
+        subnet = verify_regional_infrastructure(ec2, old, instance_types)
+        sources = {row['source_ami'] for row in inputs}
+        snapshots = {manifest['apps'][row['app']]['source_snapshot'] for row in inputs}
+        if len(snapshots) != len(inputs):
+            raise ValueError('Regional plan has duplicate source snapshots')
+        regional_images = {image['ImageId']: image for image in
+                           ec2.describe_images(ImageIds=sorted(sources), Owners=['self'])['Images']}
+        regional_snapshots = {snap['SnapshotId']: snap for snap in
+                              ec2.describe_snapshots(SnapshotIds=sorted(snapshots), OwnerIds=['self'])['Snapshots']}
+        if (set(regional_images) != sources or set(regional_snapshots) != snapshots or
+                any(snap['OwnerId'] != old['account'] or snap['State'] != 'completed' or snap.get('Encrypted')
+                    for snap in regional_snapshots.values())):
+            raise ValueError('Regional source AMIs or unencrypted completed snapshots are unavailable')
     rows = []
     for row in inputs:
         path = previous / (row['app'] + '-state.json')
@@ -936,7 +1192,7 @@ def prepare(args):
             frozen = manifest['apps'][row['app']]
             if source != frozen['source_ami']:
                 raise ValueError('Plan source differs from frozen hotfix source')
-            image = ec2.describe_images(ImageIds=[source])['Images'][0]
+            image = regional_images[source] if regional else ec2.describe_images(ImageIds=[source])['Images'][0]
             if image['OwnerId'] != old['account'] or image['State'] != 'available':
                 raise ValueError('Frozen source AMI is unavailable or not publisher-owned')
             root = [entry['Ebs']['SnapshotId'] for entry in image['BlockDeviceMappings'] if entry['DeviceName'] == image['RootDeviceName'] and 'Ebs' in entry]
@@ -950,6 +1206,9 @@ def prepare(args):
                              version=manifest['release'], technical_release=manifest['technical_release'],
                              release_notes=manifest['release_notes'],
                              ami_description='TurnKey ' + row['app'] + ' ' + manifest['release'] + ' maintenance release'))
+            if regional:
+                verify_hub_source(image, row['app'], frozen['source_snapshot'], old['account'])
+                rows[-1].update(region=old['region'], source_snapshot=frozen['source_snapshot'])
             continue
         ent = catalog.describe_entity(Catalog='AWSMarketplace', EntityId=row['product_id'])
         data = ent.get('DetailsDocument') or json.loads(ent['Details'])
@@ -976,16 +1235,20 @@ def prepare(args):
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
     resources = {k: old[k] for k in ['region', 'account', 'subnet', 'worker_ami']}
     resources.update(batch=batch, workers=[], key_name=batch,
-                     cloudtask_root=args.cloudtask_root or '/home/agent/' + state.name)
+                     cloudtask_root=args.cloudtask_root or '/home/agent/' + (
+                         batch + '-' + old['region'] if regional else state.name))
     if hub:
         resources['channel'] = 'hub'
+    if regional:
+        resources.update(release=hotfix.REGIONAL_RELEASE, instance_type=invocation_type,
+                         boot_instance_type=boot_type, availability_zone=subnet['AvailabilityZone'])
     if manifest:
         hotfix.freeze(manifest_path, state / 'hotfix-inputs')
         resources['hotfix_manifest'] = 'hotfix-inputs/hotfix.json'
         resources['hotfix_manifest_sha256'] = hotfix.sha(state / resources['hotfix_manifest'])
     save(state / 'resources.json', resources)
     ec2.import_key_pair(KeyName=batch, PublicKeyMaterial=key.with_suffix('.pub').read_bytes())
-    vpc = ec2.describe_subnets(SubnetIds=[old['subnet']])['Subnets'][0]['VpcId']
+    vpc = (subnet or ec2.describe_subnets(SubnetIds=[old['subnet']])['Subnets'][0])['VpcId']
     resources['security_group'] = ec2.create_security_group(GroupName=batch, Description='Temporary parallel AMI refresh workers', VpcId=vpc)['GroupId']
     save(state / 'resources.json', resources)
     with urllib.request.urlopen('https://checkip.amazonaws.com', timeout=15) as response:
@@ -993,7 +1256,7 @@ def prepare(args):
     ec2.authorize_security_group_ingress(GroupId=resources['security_group'], IpPermissions=[
         {'IpProtocol': 'tcp', 'FromPort': 22, 'ToPort': 22, 'IpRanges': [{'CidrIp': ip + '/32'}]}])
     tags = [{'Key': 'RefreshBatch', 'Value': batch}, {'Key': 'TurnKeyLifecycle', 'Value': 'disposable'}]
-    launched = ec2.run_instances(ImageId=old['worker_ami'], InstanceType='m7i.large', MinCount=args.workers, MaxCount=args.workers,
+    launched = ec2.run_instances(ImageId=old['worker_ami'], InstanceType=invocation_type, MinCount=args.workers, MaxCount=args.workers,
                                  KeyName=batch, SubnetId=old['subnet'], SecurityGroupIds=[resources['security_group']],
                                  MetadataOptions={'HttpTokens': 'required'}, ClientToken=batch,
                                  TagSpecifications=[{'ResourceType': k, 'Tags': tags} for k in ['instance', 'volume']])
@@ -1051,6 +1314,18 @@ def main():
         if not args.from_batch: p.error('prepare requires --from-batch')
         prepare(args); return
     r = Refresh(args)
+    if r.resources.get('release') == hotfix.REGIONAL_RELEASE and args.action in ('run', 'boot-verify', 'cleanup'):
+        with (r.state / '.regional-controller.lock').open('a') as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit('A controller is already running this regional batch') from None
+            dispatch(r, args)
+    else:
+        dispatch(r, args)
+
+
+def dispatch(r, args):
     if args.action == 'run':
         try:
             r.run()

@@ -1,0 +1,206 @@
+import copy
+import gzip
+import io
+import json
+from pathlib import Path
+import runpy
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from test_ec2_refresh import ROOT, module
+
+
+hotfix = module.hotfix
+planner = runpy.run_path(str(ROOT / 'bin/prepare-1905-hub-regions'))
+COMMIT = 'b' * 40
+ACCOUNT = '123456789012'
+REGION = 'us-west-2'
+PINS = {name: {'version': version, 'sha256': f'{i:064x}', 'source_main': COMMIT}
+        for i, (name, version) in enumerate([
+            ('inithooks', '2.3.11'), ('turnkey-hub', '2.3.11'), ('confconsole', '2.2.9'),
+            ('webmin-tklbam', '1.2.8'), ('webmin-turnkey', '1.2.8')])}
+
+
+class RegionalInputTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+
+        def asset(name, content=b'fixture'):
+            target = self.state / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            return {'path': name, 'sha256': hotfix.sha(target), 'source_main': COMMIT}
+
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w') as archive:
+            archive.add(ROOT / 'patches/library-19.0.5', arcname=hotfix.REGIONAL_PATCH)
+        with patch.object(hotfix, 'archive_patch', return_value=raw.getvalue()):
+            bundle = hotfix.release_patch_1905(ROOT, COMMIT, PINS)
+            self.assertEqual(bundle, hotfix.release_patch_1905(ROOT, COMMIT, dict(reversed(list(PINS.items())))))
+        with tarfile.open(fileobj=io.BytesIO(bundle)) as archive:
+            self.assertEqual(archive.extractfile(hotfix.REGIONAL_PATCH + '/conf/post-overlay').read(),
+                             (ROOT / 'patches/library-19.0.5/conf/post-overlay').read_bytes())
+        self.manifest = self.state / 'hotfix.json'
+        self.data = {'release': '19.0.5', 'technical_release': '19.0.5.19', 'region': REGION,
+                     'release_notes': 'Maintenance release.', 'packages': copy.deepcopy(PINS),
+                     'sources': {key: COMMIT for key in ('release_main', 'common_main', 'buildtasks_main', 'controller_main')},
+                     'shared_patch': asset(hotfix.REGIONAL_PATCH + '.tar.gz', gzip.compress(bundle, mtime=0)),
+                     'aptconf_tag': asset('aptconf-tag'), 'profile_generator': asset('generate-tklbam-profile'),
+                     'apps': {'core': {'source_identity': 'turnkey-core-19.0.4.3-trixie-amd64',
+                                       'source_main': COMMIT, 'source_ami': 'ami-0123', 'source_snapshot': 'snap-0123',
+                                       'identity_package': asset('identity.deb'), 'profile_conf': {'core': asset('conf/core')}}}}
+
+    def load(self, data=None):
+        self.manifest.write_text(json.dumps(data or self.data))
+        return hotfix.load(self.manifest)
+
+    def test_freezes_exact_pins_and_source_identity(self):
+        valid = self.load()
+        self.assertEqual(valid, self.data)
+        self.assertEqual(hotfix.load(hotfix.freeze(self.manifest, self.state / 'frozen')), valid)
+        self.data['packages']['confconsole']['sha256'] = 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'differs from exact release receipt'):
+            self.load()
+
+    def test_rejects_legacy_version_mixed_channel_region_or_source(self):
+        valid = self.load()
+        for channel, region in (('hub', 'us-east-1'), ('marketplace', REGION)):
+            with self.subTest(channel=channel, region=region), self.assertRaisesRegex(ValueError, 'Hub batch'):
+                module.verify_regional_scope(valid, channel, region)
+        wrong = copy.deepcopy(self.data)
+        wrong['technical_release'] = '19.0.5.1'
+        with self.assertRaisesRegex(ValueError, 'EC2 hotfix identity'):
+            self.load(wrong)
+        wrong = copy.deepcopy(self.data)
+        wrong['apps']['core']['source_identity'] = 'turnkey-core-19.0.4.2-trixie-amd64'
+        with self.assertRaisesRegex(ValueError, 'expected 19.0.4 Hub build'):
+            self.load(wrong)
+
+    def test_mounted_source_identity_is_checked_before_applying_patch(self):
+        self.load()
+        root = self.state / 'root'
+        (root / 'etc/default').mkdir(parents=True)
+        (root / 'etc/default/inithooks').write_text('RUN_FIRSTBOOT=true\n')
+        (root / 'etc/turnkey_version').write_text('turnkey-core-19.0.4.2-trixie-amd64\n')
+        with patch.object(hotfix, 'run') as run, self.assertRaisesRegex(ValueError, 'mounted root differs'):
+            hotfix.install(root, self.manifest, 'core')
+        run.assert_not_called()
+
+    def test_receipt_verifies_applicable_installed_versions(self):
+        mandatory = 'inithooks\t2.3.11\tinstall ok installed\nconfconsole\t2.2.9\tinstall ok installed\n'
+        self.assertEqual(hotfix.installed_1905_packages(PINS, mandatory), {'inithooks': '2.3.11', 'confconsole': '2.2.9'})
+        hub = mandatory + 'webmin\t2.660\tinstall ok installed\nturnkey-hub\t2.3.11\tinstall ok installed\n'
+        for unsupported in (hub, mandatory.replace('2.2.9', '2.2.10')):
+            with self.assertRaisesRegex(ValueError, 'exact 19.0.5 package versions'):
+                hotfix.installed_1905_packages(PINS, unsupported)
+
+
+class RegionalSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        refresh = module.Refresh.__new__(module.Refresh)
+        self.refresh = refresh
+        refresh.state = Path(directory.name)
+        refresh.region = REGION
+        refresh.batch = 'fixture-batch'
+        refresh.resources = {'channel': 'hub', 'account': ACCOUNT}
+        refresh.ec2 = Mock()
+        refresh.snapshot_ec2 = Mock()
+        refresh.volume = Mock(return_value={'State': 'available'})
+        refresh.hotfix = {'release': '19.0.5'}
+        self.ami = {'ImageId': 'ami-1234', 'OwnerId': ACCOUNT, 'State': 'available', 'Public': False,
+                    'Architecture': 'x86_64', 'RootDeviceName': '/dev/xvda',
+                    'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'SnapshotId': 'snap-1234'}}],
+                    'Tags': [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}, {'Key': 'Appliance', 'Value': 'core'}]}
+        self.item = {'app': 'core', 'source_ami': 'ami-1234', 'volume': 'vol-dcba', 'snapshot': 'snap-dcba',
+                     'original': self.ami, 'hotfix_manifest_sha256': 'a' * 64}
+        self.proof = refresh.state / 'core-local-snapshot.json'
+
+    def test_rejects_wrong_root_or_owner(self):
+        module.verify_hub_source(self.ami, 'core', 'snap-1234', ACCOUNT)
+        for wrong in ({**self.ami, 'Public': True}, {**self.ami, 'OwnerId': 'foreign'},
+                      {**self.ami, 'Tags': []}, {**self.ami, 'Architecture': 'arm64'}):
+            with self.assertRaisesRegex(ValueError, 'outside the verified regional'):
+                module.verify_hub_source(wrong, 'core', 'snap-1234', ACCOUNT)
+        with self.assertRaisesRegex(ValueError, 'outside the verified regional'):
+            module.verify_hub_source(self.ami, 'core', 'snap-badc', ACCOUNT)
+
+    def test_lost_create_snapshot_response_recovers_without_second_request(self):
+        refresh = self.refresh
+        generated = {'SnapshotId': 'snap-dcba', 'OwnerId': ACCOUNT, 'VolumeId': 'vol-dcba',
+                     'Tags': refresh.tags('core', 'release'), 'State': 'pending'}
+        refresh.ec2.describe_snapshots.side_effect = [{'Snapshots': []}, {'Snapshots': [generated]}]
+        refresh.snapshot_ec2.create_snapshot.side_effect = ConnectionError('lost response')
+        with self.assertRaisesRegex(ConnectionError, 'lost response'):
+            refresh.snapshot_local(self.item)
+        self.assertEqual(json.loads(self.proof.read_text())['status'], 'REQUESTED')
+        self.assertEqual(refresh.snapshot_local(self.item), generated['SnapshotId'])
+        refresh.snapshot_ec2.create_snapshot.assert_called_once()
+        proof = json.loads(self.proof.read_text())
+        self.assertEqual((proof['region'], proof['status'], proof['snapshot']), (REGION, 'CREATED', 'snap-dcba'))
+        self.proof.write_text(json.dumps({**proof, 'region': 'us-east-1'}))
+        with self.assertRaisesRegex(ValueError, 'snapshot receipt differs'):
+            refresh.snapshot_local(self.item)
+        self.assertEqual(refresh.ec2.describe_snapshots.call_count, 2)
+
+    def test_register_recovers_exact_private_ami_only(self):
+        refresh = self.refresh
+        image = {**self.ami, 'ImageId': 'ami-dcba', 'Name': 'turnkey-core-19.0.5.19-hotfix-r1',
+                 'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'SnapshotId': 'snap-dcba'}}],
+                 'Tags': refresh.tags('core', 'release') + [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]}
+        request = {key: image[key] for key in ('Name', 'Architecture', 'RootDeviceName')}
+        refresh.ec2.describe_images.return_value = {'Images': [image]}
+        self.assertEqual(refresh.register_regional_ami(self.item, request), 'ami-dcba')
+        self.assertEqual(refresh.register_regional_ami(self.item, request), 'ami-dcba')
+        refresh.ec2.register_image.assert_not_called()
+        image['BlockDeviceMappings'][0]['Ebs']['SnapshotId'] = 'snap-badc'
+        with self.assertRaisesRegex(ValueError, 'outside the exact regional'):
+            refresh.register_regional_ami(self.item, request)
+
+    def test_launch_permissions_preserve_private_grants_and_have_readback(self):
+        refresh = self.refresh
+        grant = {'UserId': '012345678901'}
+        refresh.ec2.describe_image_attribute.side_effect = [{'LaunchPermissions': [grant]},
+                                                            {'LaunchPermissions': []},
+                                                            {'LaunchPermissions': [grant]}]
+        proof = refresh.verify_regional_launch_grants({**self.item, 'ami': 'ami-dcba'})
+        self.assertEqual(proof['preserved_grant_count'], 1)
+        refresh.ec2.modify_image_attribute.assert_called_once_with(ImageId='ami-dcba', LaunchPermission={'Add': [grant]})
+
+    def test_profile_receipt_waits_and_checks_public_endpoint(self):
+        path = self.refresh.state / 'publication.json'
+        path.write_text('{}')
+        self.refresh.args = SimpleNamespace(profile_publications=path)
+        identity = 'turnkey-core-19.0.5.19-trixie-amd64'
+        item = {**self.item, 'profile': {'identity': identity, 'profile_sha256': 'f' * 64}}
+        self.assertFalse(self.refresh.profile_published(item))
+        entry = {**item['profile'], 'public_readback_sha256': 'f' * 64, 'url': 'https://example.org'}
+        path.write_text(json.dumps({'core': entry}))
+        with self.assertRaisesRegex(ValueError, 'different public endpoint'):
+            self.refresh.profile_published(item)
+        entry['url'] = 'https://hub.turnkeylinux.org/api/backup/archive/?profile_id=' + identity
+        path.write_text(json.dumps({'core': entry}))
+        self.assertTrue(self.refresh.profile_published(item))
+
+
+class PredecessorInventoryTest(unittest.TestCase):
+    def test_requires_verified_exact_catalog_coverage(self):
+        entries = [{'region': region, 'app': 'core', 'ami': f'ami-{i:017x}', 'verified': True,
+                    'root_snapshot': f'snap-{i:017x}'} for i, region in enumerate(planner['REGIONS'])]
+        inventory = {'verified_utc': '2026-11-22T04:55:34Z', 'images': entries}
+        catalog = {'schema': 'turnkey-hub-v19-ami-manifest-v1', 'images': [
+            {'region': row['region'], 'appliance': row['app'], 'ami_id': row['ami']} for row in entries]}
+        select = planner['predecessor_inventory']
+        self.assertEqual(len(select(inventory, catalog, ['core'])), 10)
+        entries[3]['verified'] = False
+        with self.assertRaisesRegex(ValueError, 'differs from the verified catalog'):
+            select(inventory, catalog, ['core'])
+        entries.pop()
+        with self.assertRaisesRegex(ValueError, 'one verified catalog binding'):
+            select(inventory, catalog, ['core'])

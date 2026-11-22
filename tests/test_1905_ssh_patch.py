@@ -1,4 +1,5 @@
 import importlib.machinery
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,26 @@ class HotfixPackageTests(unittest.TestCase):
              mock_patch.object(patch, 'run'), \
              self.assertRaisesRegex(ValueError, 'confconsole 2.2.8 or later required'):
             patch.install_hotfix_packages()
+
+    def test_exact_candidates_are_bound_to_apt_index_bytes(self):
+        hashes = {'confconsole': 'a' * 64, 'inithooks': 'b' * 64}
+        rules = {name: {'minimum_version': '1', 'version': '2', 'sha256': digest}
+                 for name, digest in hashes.items()}
+        with tempfile.TemporaryDirectory() as directory:
+            metadata = Path(directory) / 'packages.json'
+            metadata.write_text(json.dumps(rules))
+            with mock_patch.object(patch, 'HOTFIX_PACKAGES', metadata), \
+                 mock_patch.object(patch, 'installed_versions', return_value={}), \
+                 mock_patch.object(patch, 'run', side_effect=['SHA256: ' + hashes['confconsole'],
+                                                            'SHA256: ' + hashes['inithooks'], '']) as run:
+                self.assertEqual(patch.install_hotfix_packages(), rules)
+                run.assert_called_with(patch.APT_INSTALL + ['confconsole=2', 'inithooks=2'])
+            with mock_patch.object(patch, 'HOTFIX_PACKAGES', metadata), \
+                 mock_patch.object(patch, 'installed_versions', return_value={}), \
+                 mock_patch.object(patch, 'run', return_value='SHA256: ' + 'f' * 64) as run, \
+                 self.assertRaisesRegex(ValueError, 'signed APT candidate bytes differ'):
+                patch.install_hotfix_packages()
+            run.assert_called_once_with(['apt-cache', 'show', 'confconsole=2'])
 
 
 if __name__ == '__main__':

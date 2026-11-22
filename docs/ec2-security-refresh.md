@@ -142,8 +142,33 @@ Publish and verify the exact exported profile, then resume the same batch with
 `run --profile-publications "$PROFILE_RECEIPTS"`. Keep the batch workers until
 this phase completes. Run `cleanup --state "$BATCH"` after acceptance or if
 abandoning the batch. Cleanup preserves registered output AMIs and their
-snapshots. Hub candidate results are inputs to separate regional copy and
+snapshots. For 19.0.4, pass Hub candidate results to the regional copy and
 catalog steps. The Hub mode rejects Marketplace publication actions.
+
+### Region-local 19.0.5 Hub batches
+
+Run `bin/prepare-1905-hub-regions --inventory-only` with the retained 19.0.4
+`--previous-hotfix`, verified `--predecessors` and `--catalog` JSON files to
+check the 850 app and region bindings offline. Add `--packages` with the
+verified 19.0.5 APT receipt, `--controller-main`, `--release-main` and
+`--output`, and omit `--inventory-only`, to write all ten frozen plans.
+`index.json` records the input and output checksums. Each region receives a
+distinct technical profile identity under the public 19.0.5 release.
+
+Use each region's `plan.json` and `hotfix.json` with its own worker seed and
+batch directory. The seed supplies a publisher-owned worker AMI and a subnet
+that assigns public addresses. Optional `instance_type` and `boot_instance_type`
+fields select types available in that subnet's zone. Prepare checks the region,
+source AMI and root snapshot before allocating workers. Run the regional
+batches in parallel and publish the exported profiles before resuming for boot
+verification. Each verified regional result supplies the AMI for catalog cutover.
+
+The controller takes an EBS snapshot of the detached patched volume in the
+same region and retains the source, snapshot, registration, boot and launch
+permission evidence. If a snapshot response is lost, resume in the same
+batch with its retained `APP-local-snapshot.json`. The controller recovers the
+snapshot by volume and batch tags. Investigate an unresolved `REQUESTED`
+receipt before starting a new candidate.
 
 ## Cleanup
 

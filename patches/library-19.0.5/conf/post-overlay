@@ -38,15 +38,36 @@ def installed_versions():
 def install_hotfix_packages():
     packages = json.loads(HOTFIX_PACKAGES.read_text())
     installed = installed_versions()
-    targets = {name: rules['minimum_version'] for name, rules in packages.items()
+    targets = {name: rules for name, rules in packages.items()
                if name in installed or all(dep in installed for dep in rules.get('when_present', []))}
-    run(APT_INSTALL + list(targets))
+    if any('version' in rules or 'sha256' in rules for rules in packages.values()):
+        require(all('version' in rules and 'sha256' in rules for rules in packages.values()),
+                'incomplete exact hotfix package metadata')
+        exact = []
+        for name, rules in targets.items():
+            qualified = f"{name}={rules['version']}"
+            records = run(['apt-cache', 'show', qualified])
+            hashes = re.findall(r'(?m)^SHA256: ([0-9a-f]{64})$', records)
+            require(hashes and set(hashes) == {rules['sha256']},
+                    'signed APT candidate bytes differ: ' + qualified)
+            exact.append(qualified)
+        run(APT_INSTALL + exact)
+    else:
+        run(APT_INSTALL + list(targets))
+        verify_hotfix_packages(targets)
+        return None
+    return targets
 
+
+def verify_hotfix_packages(targets):
     installed = installed_versions()
-    for name, minimum in targets.items():
+    for name, rules in targets.items():
+        minimum = rules['minimum_version']
         version = installed.get(name)
         require(version and subprocess.run(['dpkg', '--compare-versions', version, 'ge', minimum]).returncode == 0,
                 f'{name} {minimum} or later required, found {version or "not installed"}')
+        require('version' not in rules or version == rules['version'],
+                f'{name} differs from the exact release version')
     for first, second in [('inithooks', 'turnkey-hub'), ('webmin-tklbam', 'webmin-turnkey')]:
         if first in targets and second in targets:
             require(installed[first] == installed[second], f'package versions must match: {first}, {second}')
@@ -112,8 +133,10 @@ def apply():
                           r'\s*:\s*(?:yes|true|1|on)\s*$', sources),
             'APT security signature override')
     run(['apt-get', *APT_AUTH, '-o', 'APT::Update::Error-Mode=any', 'update'])
-    install_hotfix_packages()
+    targets = install_hotfix_packages()
     install_security_updates()
+    if targets is not None:
+        verify_hotfix_packages(targets)
     print(run(['bash', str(Path(__file__).with_name('clean-old-kernels'))]))
     update_ssh_auth_tries()
 

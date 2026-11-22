@@ -16,13 +16,68 @@ import tarfile
 PACKAGES = {'inithooks', 'turnkey-hub', 'tklbam', 'confconsole', 'webmin-tklbam'}
 FLOORS = {'hubdns', 'hubclient', 'webmin', 'sudo'}
 PIN_PATH = 'library-19.0-hotfix/conf/packages.json'
+REGIONAL_RELEASE = '19.0.5'
+REGIONAL_PATCH = 'library-19.0.5'
+REGIONAL_PIN_PATH = REGIONAL_PATCH + '/conf/packages.json'
+REGIONAL_PACKAGES = {'inithooks', 'turnkey-hub', 'confconsole', 'webmin-tklbam', 'webmin-turnkey'}
 
 
 def committed_patch(repo, revision):
+    return archive_patch(repo, revision, 'library-19.0-hotfix')
+
+
+def archive_patch(repo, revision, name):
     git = ['git', '-C', str(repo)]
     epoch = subprocess.check_output([*git, 'show', '-s', '--format=%ct', revision]).decode().strip()
     return subprocess.check_output([*git, 'archive', '--format=tar', '--mtime=@' + epoch,
-        '--prefix=library-19.0-hotfix/', revision + ':patches/library-19.0-hotfix'])
+        '--prefix=' + name + '/', revision + ':patches/' + name])
+
+
+def exact_1905_pins(packages):
+    require(set(packages) == REGIONAL_PACKAGES, 'incomplete 19.0.5 package set')
+    pins = {name: {key: row[key] for key in ('version', 'sha256')} for name, row in packages.items()}
+    for pin in pins.values():
+        require(re.fullmatch(r'[0-9][a-zA-Z0-9.+:~\-]*', pin['version']) and
+                not re.search(r'(?i)(?:\+|[.-])qa', pin['version']) and
+                re.fullmatch(r'[0-9a-f]{64}', pin['sha256']), 'invalid 19.0.5 package version or SHA-256')
+    for first, second in (('inithooks', 'turnkey-hub'), ('webmin-tklbam', 'webmin-turnkey')):
+        require(pins[first]['version'] == pins[second]['version'], 'mismatched 19.0.5 package pair')
+    return pins
+
+
+def release_patch_1905(repo, revision, packages):
+    """Return the committed incremental patch with exact signed APT pins."""
+    pins = exact_1905_pins(packages)
+    output = io.BytesIO()
+    raw = archive_patch(repo, revision, REGIONAL_PATCH)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as source, tarfile.open(fileobj=output, mode='w') as target:
+        rules = json.load(source.extractfile(REGIONAL_PIN_PATH))
+        require(set(rules) == set(pins), 'committed 19.0.5 patch package set differs')
+        body = (json.dumps({name: {**rule, **pins[name]} for name, rule in rules.items()},
+                           sort_keys=True, indent=2) + '\n').encode()
+        for member in source:
+            if member.name == REGIONAL_PIN_PATH:
+                member.size = len(body)
+                target.addfile(member, io.BytesIO(body))
+            else:
+                target.addfile(member, source.extractfile(member) if member.isfile() else None)
+    return output.getvalue()
+
+
+def installed_1905_packages(packages, listing):
+    """Verify the final package inventory and return applicable release packages."""
+    installed = {}
+    for line in listing.splitlines():
+        name, version, status = line.split('\t')
+        if status == 'install ok installed':
+            installed[name] = version
+    expected = {'inithooks', 'confconsole'} | (set(installed) & REGIONAL_PACKAGES)
+    if {'webmin', 'turnkey-hub'} <= set(installed):
+        expected.update(('webmin-tklbam', 'webmin-turnkey'))
+    versions = {name: packages[name]['version'] for name in sorted(expected)}
+    require(all(installed.get(name) == version for name, version in versions.items()),
+            'pristine root differs from the exact 19.0.5 package versions')
+    return versions
 
 
 def patch_with_resolved_packages(raw, pins):
@@ -81,11 +136,18 @@ def load(path):
     data = json.loads(path.read_text())
     technical = data.get('technical_release')
     release = data['release']
+    regional = release == REGIONAL_RELEASE
     build = re.fullmatch(re.escape(release) + r'\.([1-9][0-9]*)', technical) if isinstance(technical, str) else None
-    require(build and (release == '19.0.4' or (release == '19.0.3' and int(build.group(1)) >= 12)),
+    require(build and (release == '19.0.4' or (release == '19.0.3' and int(build.group(1)) >= 12)
+                       or (regional and int(build.group(1)) >= 10)),
             'unexpected EC2 hotfix identity')
     require(data.get('release_notes', '').strip(), 'release notes are required')
-    require(set(data['packages']) == PACKAGES and set(data['minimum_packages']) == FLOORS, 'incomplete package baseline')
+    if regional:
+        require(re.fullmatch(r'[a-z]{2}(?:-[a-z]+)+-[0-9]+', data.get('region', '')), 'missing regional hotfix region')
+        require(not data.get('minimum_packages'), 'regional hotfix requires exact packages')
+        exact = exact_1905_pins(data['packages'])
+    else:
+        require(set(data['packages']) == PACKAGES and set(data['minimum_packages']) == FLOORS, 'incomplete package baseline')
     commits = list(data['sources'].values())
     require({'release_main', 'buildtasks_main', 'common_main', 'controller_main'} <= set(data['sources']), 'missing source main revisions')
     for name, item in data['packages'].items():
@@ -96,6 +158,9 @@ def load(path):
         require(re.fullmatch('[a-z0-9][a-z0-9-]*', app), 'invalid app')
         require(re.fullmatch('ami-[a-f0-9]+', row['source_ami']), 'missing frozen source AMI')
         require(re.fullmatch('snap-[a-f0-9]+', row['source_snapshot']), 'missing frozen source snapshot')
+        if regional:
+            require(row.get('source_identity') == f'turnkey-{app}-19.0.4.3-trixie-amd64',
+                    'regional source identity must be the expected 19.0.4 Hub build')
         commits.append(row['source_main'])
         require('core' in row['profile_conf'] and (app == 'core' or app in row['profile_conf']), 'missing canonical profile configuration')
         for name in row['profile_conf']:
@@ -107,16 +172,23 @@ def load(path):
             require(isinstance(overlay['previous_sha256'], list), 'overlay requires accepted previous hashes')
     require(all(re.fullmatch('[0-9a-f]{40}', commit) for commit in commits), 'invalid committed main identity')
     require(data['shared_patch']['source_main'] == data['sources']['controller_main'], 'shared patch must match controller main')
-    require(Path(data['shared_patch']['path']).name == 'library-19.0-hotfix.tar.gz', 'unexpected shared patch name')
+    archive_name = REGIONAL_PATCH if regional else 'library-19.0-hotfix'
+    require(Path(data['shared_patch']['path']).name == archive_name + '.tar.gz', 'unexpected shared patch name')
     patch = asset_path(path.parent, data['shared_patch'])
     with tarfile.open(patch) as archive:
-        pins = json.load(archive.extractfile(PIN_PATH))
-    require(set(pins) == PACKAGES | FLOORS, 'incomplete shared patch pins')
-    if release == '19.0.4':
-        require(all(pin['minimum'] is False for pin in pins.values()), '19.0.4 requires a resolved package set')
-    for name in PACKAGES:
-        require(all(data['packages'][name][key] == pins[name][key] for key in ('version', 'sha256')), 'shared patch package differs: ' + name)
-    require(all(data['minimum_packages'][name] == pins[name]['version'] for name in FLOORS), 'shared patch floor differs')
+        pins = json.load(archive.extractfile(REGIONAL_PIN_PATH if regional else PIN_PATH))
+    if regional:
+        require(set(pins) == set(exact) and
+                all(all(rule.get(key) == value for key, value in exact[name].items())
+                    for name, rule in pins.items()), '19.0.5 shared patch package differs from exact release receipt')
+    else:
+        require(set(pins) == PACKAGES | FLOORS, 'incomplete shared patch pins')
+        if release == '19.0.4':
+            require(all(pin['minimum'] is False for pin in pins.values()), '19.0.4 requires a resolved package set')
+        for name in PACKAGES:
+            require(all(data['packages'][name][key] == pins[name][key] for key in ('version', 'sha256')),
+                    'shared patch package differs: ' + name)
+        require(all(data['minimum_packages'][name] == pins[name]['version'] for name in FLOORS), 'shared patch floor differs')
     for item in assets(data):
         require(item['source_main'] in commits, 'asset is outside frozen source revisions')
         asset_path(path.parent, item)
@@ -177,8 +249,17 @@ def install(root, manifest, app):
     data = load(manifest)
     row = data['apps'][app]
     factory(root)
+    if data['release'] == REGIONAL_RELEASE:
+        require((root / 'etc/turnkey_version').read_text().strip() == row['source_identity'],
+                'mounted root differs from the frozen 19.0.4 source identity')
     fix_stock_admins_permissions(root)
-    run(['tklpatch-apply', root, asset_path(manifest.parent, data['shared_patch'])])
+    output = run(['tklpatch-apply', root, asset_path(manifest.parent, data['shared_patch'])])
+    if data['release'] == REGIONAL_RELEASE:
+        require(re.search(r'(?m)^SECURITY_UPDATES_VERIFIED installed=\d+ pending=0$', output) and
+                re.search(r'(?m)^KERNEL_CLEANUP_VERIFIED retained=(?!none\b)\S+ removed=.+$', output) and
+                re.search(r'(?m)^SSH_MAX_AUTH_TRIES_VERIFIED value=6$', output),
+                '19.0.5 patch verification markers incomplete')
+        print(output, flush=True)
     package = asset_path(manifest.parent, row['identity_package'])
     identity = 'turnkey-' + app + '-' + data['technical_release']
     require(run(['dpkg-deb', '-f', package, 'Package']) == identity, 'identity DEB package name differs')
@@ -265,6 +346,9 @@ def profile(root, manifest, app, output):
                'source_main': data['apps'][app]['source_main'], 'sources': data['sources'],
                'packages_sha256': sha(output / 'packages.tsv'),
                'root_marker_sha256': sha(root / 'var/lib/turnkey-info/hotfix.json'), 'pristine': True}
+    if data['release'] == REGIONAL_RELEASE:
+        receipt.update(region=data['region'], source_snapshot=data['apps'][app]['source_snapshot'],
+                       installed_hotfix_packages=installed_1905_packages(data['packages'], packages))
     (output / 'profile-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt
 

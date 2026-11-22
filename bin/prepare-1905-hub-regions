@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Prepare all region-local Hub inputs without contacting AWS."""
+import argparse
+import concurrent.futures
+import datetime
+from email.utils import format_datetime
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+HOTFIX = runpy.run_path(str(HERE / 'ec2-hotfix.py'))
+REGIONS = ('ap-northeast-1', 'ap-south-1', 'ap-southeast-1', 'ca-central-1',
+           'eu-central-1', 'eu-west-1', 'sa-east-1', 'us-east-1', 'us-west-1', 'us-west-2')
+NOTES = 'Refresh security and shared packages and allow six SSH authentication attempts.'
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+
+
+def predecessor_inventory(verified, catalog, apps):
+    expected = {(region, app) for region in REGIONS for app in apps}
+    if catalog.get('schema') != 'turnkey-hub-v19-ami-manifest-v1' or not verified.get('verified_utc'):
+        raise ValueError('Expected the verified 19.0.4 Hub inventory and catalog')
+    images = verified['images']
+    by_app = {(row['region'], row['app']): row for row in images}
+    entries = catalog['images']
+    bindings = {(row['region'], row['appliance']): row['ami_id'] for row in entries}
+    if len(by_app) != len(images) or len(bindings) != len(entries) or set(by_app) != expected or set(bindings) != expected:
+        raise ValueError('Expected one verified catalog binding per app and region')
+    if len({row['root_snapshot'] for row in images}) != len(images) or len(set(bindings.values())) != len(entries):
+        raise ValueError('Predecessors must be distinct across apps and regions')
+    for key, row in by_app.items():
+        if (row['verified'] is not True or row['ami'] != bindings[key] or
+                not re.fullmatch(r'ami-[a-f0-9]{17}', row['ami']) or
+                not re.fullmatch(r'snap-[a-f0-9]{17}', row['root_snapshot'])):
+            raise ValueError('Predecessor differs from the verified catalog: ' + '/'.join(key))
+    return by_app
+
+
+def git(repo, *args):
+    return subprocess.check_output(['git', '-C', str(repo), *args])
+
+
+def identity_package(old_package, destination, app, technical, epoch):
+    previous = f'turnkey-{app}-19.0.4.3'
+    name = f'turnkey-{app}-{technical}'
+    contents = subprocess.check_output(['dpkg-deb', '--fsys-tarfile', old_package])
+    with tarfile.open(fileobj=io.BytesIO(contents)) as archive:
+        changelog = archive.extractfile('./usr/share/doc/' + previous + '/changelog').read()
+    date = format_datetime(datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc))
+    header = (f'{name} (1) turnkey; urgency=medium\n\n  * {NOTES}\n\n'
+              f' -- Liraz Siri <liraz@liraz.org>  {date}\n\n').encode()
+    with tempfile.TemporaryDirectory(dir=destination) as temporary:
+        package = Path(temporary) / 'package'
+        control = package / 'DEBIAN'
+        control.mkdir(parents=True)
+        (control / 'control').write_text(f'Package: {name}\nVersion: 1\nArchitecture: all\n'
+            'Maintainer: Liraz Siri <liraz@liraz.org>\nSection: misc\nPriority: optional\n'
+            f'Description: {name} release\n')
+        docs = package / 'usr/share/doc' / name
+        docs.mkdir(parents=True)
+        (docs / 'changelog').write_bytes(header + changelog)
+        for entry in [package, *package.rglob('*')]:
+            entry.chmod(0o755 if entry.is_dir() else 0o644)
+        target = destination / (name + '_1_all.deb')
+        subprocess.run(['dpkg-deb', '--root-owner-group', '--build', package, target],
+                       check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SOURCE_DATE_EPOCH=str(epoch)))
+    return target
+
+
+def prepare(args):
+    previous = args.previous_hotfix.resolve()
+    prior = HOTFIX['load'](previous)
+    if prior['release'] != '19.0.4' or prior['technical_release'] != '19.0.4.3' or len(prior['apps']) != 85:
+        raise ValueError('Expected the complete 19.0.4 Hub baseline')
+    inventory = predecessor_inventory(read(args.predecessors), read(args.catalog), prior['apps'])
+    if args.inventory_only:
+        print('Verified', len(inventory), '19.0.4 predecessor bindings across', len(REGIONS), 'regions')
+        return
+    receipt = read(args.packages)
+    packages = receipt['packages']
+    if (receipt.get('release') != '19.0.5' or receipt.get('suite') != 'trixie' or receipt.get('verified') is not True or
+            any(row.get('minimum') is not False for row in packages.values())):
+        raise ValueError('Expected the verified exact 19.0.5 package receipt')
+    if not all(re.fullmatch(r'[0-9a-f]{40}', revision) for revision in (args.controller_main, args.release_main)):
+        raise ValueError('Expected exact controller and release main revisions')
+    controller = args.controller_main
+    git(HERE.parent, 'merge-base', '--is-ancestor', controller, 'refs/heads/main')
+    epoch = int(git(HERE.parent, 'show', '-s', '--format=%ct', controller))
+    archive = gzip.compress(HOTFIX['release_patch_1905'](HERE.parent, controller, packages), mtime=0)
+    sources = {**prior['sources'], 'controller_main': controller, 'buildtasks_main': controller,
+               'release_main': args.release_main}
+    output = args.output.resolve()
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix='.hub-regions-', dir=output.parent) as temporary:
+        stage = Path(temporary) / 'output'
+        stage.mkdir()
+        common = Path(temporary) / 'shared'
+        common.mkdir()
+
+        def asset(path, commit):
+            return {'path': path.name, 'sha256': HOTFIX['sha'](path), 'source_main': commit}
+
+        files = {'library-19.0.5.tar.gz': archive,
+                 'generate-tklbam-profile': git(HERE.parent, 'show', controller + ':bin/generate-tklbam-profile'),
+                 'aptconf-tag': git(HERE.parent, 'show', controller + ':bin/aptconf-tag')}
+        shared = {}
+        for name, body in files.items():
+            path = common / name
+            path.write_bytes(body)
+            shared[name] = asset(path, controller)
+
+        def packet(number_region):
+            number, region = number_region
+            technical = '19.0.5.' + str(number)
+            directory = stage / region
+            directory.mkdir()
+            for name in shared:
+                (directory / name).hardlink_to(common / name)
+            apps = {}
+            for app, old in sorted(prior['apps'].items()):
+                predecessor = inventory[region, app]
+                old_package = HOTFIX['asset_path'](previous.parent, old['identity_package'])
+                package = identity_package(old_package, directory, app, technical, epoch)
+                for ref in old['profile_conf'].values():
+                    target = directory / ref['path']
+                    if not target.exists():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(HOTFIX['asset_path'](previous.parent, ref), target)
+                apps[app] = {'source_ami': predecessor['ami'], 'source_snapshot': predecessor['root_snapshot'],
+                             'source_identity': f'turnkey-{app}-19.0.4.3-trixie-amd64', 'source_main': old['source_main'],
+                             'profile_conf': old['profile_conf'], 'identity_package': asset(package, old['source_main'])}
+            manifest = {'release': '19.0.5', 'technical_release': technical, 'region': region, 'release_notes': NOTES,
+                        'sources': sources, 'packages': packages, 'apps': apps, 'shared_patch': shared['library-19.0.5.tar.gz'],
+                        'profile_generator': shared['generate-tklbam-profile'], 'aptconf_tag': shared['aptconf-tag']}
+            path = directory / 'hotfix.json'
+            write(path, manifest)
+            plan = directory / 'plan.json'
+            write(plan, [{'app': app, 'source_ami': row['source_ami']} for app, row in apps.items()])
+            HOTFIX['load'](path)
+            return region, {'technical_release': technical, 'app_count': len(apps),
+                            'manifest_sha256': HOTFIX['sha'](path), 'plan_sha256': HOTFIX['sha'](plan)}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+            regions = dict(pool.map(packet, enumerate(REGIONS, 10)))
+        write(stage / 'index.json', {'release': '19.0.5', 'controller_main': controller,
+                                    'release_main': args.release_main, 'predecessors_sha256': HOTFIX['sha'](args.predecessors),
+                                    'catalog_sha256': HOTFIX['sha'](args.catalog), 'packages_sha256': HOTFIX['sha'](args.packages),
+                                    'shared_patch_sha256': shared['library-19.0.5.tar.gz']['sha256'], 'regions': regions})
+        stage.rename(output)
+    print('Prepared', len(inventory), 'frozen Hub inputs in', output)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for option in ('previous-hotfix', 'predecessors', 'catalog'):
+        cli.add_argument('--' + option, required=True, type=Path)
+    cli.add_argument('--inventory-only', action='store_true')
+    cli.add_argument('--packages', type=Path)
+    cli.add_argument('--output', type=Path)
+    cli.add_argument('--controller-main')
+    cli.add_argument('--release-main')
+    cli.add_argument('--workers', type=int, default=4)
+    args = cli.parse_args()
+    if not args.inventory_only and not all((args.packages, args.output, args.controller_main, args.release_main)):
+        cli.error('packet preparation requires --packages, --output, --controller-main and --release-main')
+    if not 1 <= args.workers <= len(REGIONS):
+        cli.error('--workers must be between one and ten')
+    prepare(args)
+
+
+if __name__ == '__main__':
+    main()
