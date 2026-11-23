@@ -224,7 +224,9 @@ def package_version(root, name, optional=False):
 
 def factory(root):
     require('RUN_FIRSTBOOT=true' in (root / 'etc/default/inithooks').read_text().splitlines(), 'root has already completed setup')
-    for name in ['var/lib/turnkey-mail/state.json', 'var/lib/hubdns/sub_apikey', 'var/lib/tklbam/key', 'var/lib/turnkey-onboarding/state.json']:
+    for name in ['var/lib/turnkey-mail/state.json', 'var/lib/turnkey-mail/registration.json',
+                 'var/lib/turnkey-hub/state.json', 'var/lib/turnkey-hub/registration.json',
+                 'var/lib/hubdns/sub_apikey', 'var/lib/tklbam/key', 'var/lib/turnkey-onboarding/state.json']:
         require(not (root / name).exists(), 'initialized service state in source: ' + name)
 
 
