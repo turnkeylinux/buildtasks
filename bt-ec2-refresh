@@ -916,6 +916,9 @@ grep -qx 'permitrootlogin no' <<< "$root_ssh"
                     versions = item['profile']['installed_hotfix_packages']
                     script += "grep -qx 'maxauthtries 6' <<< \"$admin_ssh\"\n"
                     script += "grep -qx 'maxauthtries 6' <<< \"$root_ssh\"\n"
+                    script += '''test ! -e /run/tkl-release-apt
+test ! -e /etc/apt/sources.list.d/turnkey-release-candidate.list
+'''
                 for name, version in versions.items():
                     script += 'test "$(dpkg-query -W -f=\'${Version}\' ' + shlex.quote(name) + ')" = ' + shlex.quote(version) + '\n'
                 script += 'test "$(sha256sum /var/lib/turnkey-info/hotfix.json | cut -d\' \' -f1)" = ' + shlex.quote(item['root_marker_sha256']) + '\n' if item.get('root_marker_sha256') else ''

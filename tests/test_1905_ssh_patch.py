@@ -75,7 +75,7 @@ class SecurityUpdateTests(unittest.TestCase):
 class HotfixPackageTests(unittest.TestCase):
     def test_installs_new_webmin_module_on_hub_capable_webmin_image(self):
         old = {'webmin': '2.660', 'turnkey-hub': '2.3.10', 'webmin-tklbam': '1.2.7'}
-        updated = {'inithooks': '2.3.11', 'confconsole': '2.2.8', 'turnkey-hub': '2.3.11',
+        updated = {'inithooks': '2.3.11', 'confconsole': '2.2.8', 'tklbam': '1.5.8', 'turnkey-hub': '2.3.11',
                    'webmin-tklbam': '1.2.8', 'webmin-turnkey': '1.2.8'}
         with mock_patch.object(patch, 'installed_versions', side_effect=[old, updated]), \
              mock_patch.object(patch, 'run') as run:
@@ -83,14 +83,14 @@ class HotfixPackageTests(unittest.TestCase):
             run.assert_called_once_with(patch.APT_INSTALL + list(updated))
 
     def test_omits_unneeded_packages_on_images_without_hub_or_webmin(self):
-        updated = {'inithooks': '2.3.11', 'confconsole': '2.2.8'}
+        updated = {'inithooks': '2.3.11', 'confconsole': '2.2.8', 'tklbam': '1.5.8'}
         with mock_patch.object(patch, 'installed_versions', side_effect=[{}, updated]), \
              mock_patch.object(patch, 'run') as run:
             patch.install_hotfix_packages()
             run.assert_called_once_with(patch.APT_INSTALL + list(updated))
 
     def test_rejects_a_stale_signed_candidate(self):
-        updated = {'inithooks': '2.3.11', 'confconsole': '2.2.7'}
+        updated = {'inithooks': '2.3.11', 'confconsole': '2.2.7', 'tklbam': '1.5.8'}
         with mock_patch.object(patch, 'installed_versions', side_effect=[{}, updated]), \
              mock_patch.object(patch, 'run'), \
              self.assertRaisesRegex(ValueError, 'confconsole 2.2.8 or later required'):

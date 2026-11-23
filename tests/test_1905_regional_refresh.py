@@ -22,7 +22,7 @@ ACCOUNT = '123456789012'
 REGION = 'us-west-2'
 PINS = {name: {'version': version, 'sha256': f'{i:064x}', 'source_main': COMMIT}
         for i, (name, version) in enumerate([
-            ('inithooks', '2.3.11'), ('turnkey-hub', '2.3.11'), ('confconsole', '2.2.9'),
+            ('inithooks', '2.3.11'), ('turnkey-hub', '2.3.11'), ('confconsole', '2.2.9'), ('tklbam', '1.5.8'),
             ('webmin-tklbam', '1.2.8'), ('webmin-turnkey', '1.2.8')])}
 
 
@@ -94,12 +94,43 @@ class RegionalInputTest(unittest.TestCase):
         run.assert_not_called()
 
     def test_receipt_verifies_applicable_installed_versions(self):
-        mandatory = 'inithooks\t2.3.11\tinstall ok installed\nconfconsole\t2.2.9\tinstall ok installed\n'
-        self.assertEqual(hotfix.installed_1905_packages(PINS, mandatory), {'inithooks': '2.3.11', 'confconsole': '2.2.9'})
+        mandatory = ('inithooks\t2.3.11\tinstall ok installed\nconfconsole\t2.2.9\tinstall ok installed\n'
+                     'tklbam\t1.5.8\tinstall ok installed\n')
+        self.assertEqual(hotfix.installed_1905_packages(PINS, mandatory),
+                         {'inithooks': '2.3.11', 'confconsole': '2.2.9', 'tklbam': '1.5.8'})
         hub = mandatory + 'webmin\t2.660\tinstall ok installed\nturnkey-hub\t2.3.11\tinstall ok installed\n'
-        for unsupported in (hub, mandatory.replace('2.2.9', '2.2.10')):
+        for unsupported in (hub, mandatory.replace('2.2.9', '2.2.10'), mandatory.replace('1.5.8', '1.5.7')):
             with self.assertRaisesRegex(ValueError, 'exact 19.0.5 package versions'):
                 hotfix.installed_1905_packages(PINS, unsupported)
+
+    def test_private_apt_transport_is_retained_and_binds_keyring_and_inrelease(self):
+        inrelease = b'signed release metadata fixture'
+        keyring = b'stock archive keyring fixture'
+        path = self.state / hotfix.PRIVATE_APT_ARCHIVE
+        with tarfile.open(path, 'w:gz') as archive:
+            for name, body in [('repository/dists/trixie/InRelease', inrelease),
+                               ('keyrings/tkl-archive-keyring.gpg', keyring)]:
+                member = tarfile.TarInfo(name)
+                member.size = len(body)
+                archive.addfile(member, io.BytesIO(body))
+        self.data['private_apt'] = {'path': path.name, 'sha256': hotfix.sha(path), 'bytes': path.stat().st_size,
+                                    'keyring_sha256': module.hashlib.sha256(keyring).hexdigest(),
+                                    'inrelease_sha256': module.hashlib.sha256(inrelease).hexdigest()}
+        self.load()
+        manifest = hotfix.freeze(self.manifest, self.state / 'frozen')
+        root = self.state / 'root'
+        stock = root / hotfix.PRIVATE_APT_KEYRING
+        stock.parent.mkdir(parents=True)
+        stock.write_bytes(keyring)
+        staged = self.state / 'staged'
+        hotfix.stage_private_apt(root, manifest, staged)
+        self.assertEqual((staged / 'repository/dists/trixie/InRelease').read_bytes(), inrelease)
+        stock.write_bytes(b'another keyring')
+        with self.assertRaisesRegex(ValueError, 'stock APT keyring differs'):
+            hotfix.stage_private_apt(root, manifest, staged)
+        (manifest.parent / path.name).write_bytes(b'tampered transport')
+        with self.assertRaisesRegex(ValueError, 'asset hash differs'):
+            hotfix.load(manifest)
 
 
 class RegionalSnapshotTest(unittest.TestCase):

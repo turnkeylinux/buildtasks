@@ -92,11 +92,17 @@ def prepare(args):
     if args.inventory_only:
         print('Verified', len(inventory), '19.0.4 predecessor bindings across', len(REGIONS), 'regions')
         return
+    apps = set(args.apps.split(',')) if args.apps else set(prior['apps'])
+    regions = set(args.regions.split(',')) if args.regions else set(REGIONS)
+    if not apps <= prior['apps'].keys() or not regions <= set(REGIONS):
+        raise ValueError('Requested app or region is outside the verified inventory')
     receipt = read(args.packages)
     packages = receipt['packages']
     if (receipt.get('release') != '19.0.5' or receipt.get('suite') != 'trixie' or receipt.get('verified') is not True or
             any(row.get('minimum') is not False for row in packages.values())):
         raise ValueError('Expected the verified exact 19.0.5 package receipt')
+    if (receipt.get('distribution') == 'private-candidate') != bool(args.private_apt):
+        raise ValueError('Private package receipts require their exact private APT transport')
     if not all(re.fullmatch(r'[0-9a-f]{40}', revision) for revision in (args.controller_main, args.release_main)):
         raise ValueError('Expected exact controller and release main revisions')
     controller = args.controller_main
@@ -127,6 +133,12 @@ def prepare(args):
             path = common / name
             path.write_bytes(body)
             shared[name] = asset(path, controller)
+        private_apt = None
+        if args.private_apt:
+            name = HOTFIX['PRIVATE_APT_ARCHIVE']
+            shutil.copyfile(args.private_apt, common / name)
+            private_apt = {**receipt['transport'], 'path': name}
+            HOTFIX['private_apt_archive'](common, private_apt)
 
         def packet(number_region):
             number, region = number_region
@@ -135,8 +147,9 @@ def prepare(args):
             directory.mkdir()
             for name in shared:
                 (directory / name).hardlink_to(common / name)
-            apps = {}
-            for app, old in sorted(prior['apps'].items()):
+            app_inputs = {}
+            for app in sorted(apps):
+                old = prior['apps'][app]
                 predecessor = inventory[region, app]
                 old_package = HOTFIX['asset_path'](previous.parent, old['identity_package'])
                 package = identity_package(old_package, directory, app, technical, epoch)
@@ -145,28 +158,33 @@ def prepare(args):
                     if not target.exists():
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(HOTFIX['asset_path'](previous.parent, ref), target)
-                apps[app] = {'source_ami': predecessor['ami'], 'source_snapshot': predecessor['root_snapshot'],
-                             'source_identity': f'turnkey-{app}-19.0.4.3-trixie-amd64', 'source_main': old['source_main'],
-                             'profile_conf': old['profile_conf'], 'identity_package': asset(package, old['source_main'])}
+                app_inputs[app] = {'source_ami': predecessor['ami'], 'source_snapshot': predecessor['root_snapshot'],
+                                   'source_identity': f'turnkey-{app}-19.0.4.3-trixie-amd64', 'source_main': old['source_main'],
+                                   'profile_conf': old['profile_conf'], 'identity_package': asset(package, old['source_main'])}
             manifest = {'release': '19.0.5', 'technical_release': technical, 'region': region, 'release_notes': NOTES,
-                        'sources': sources, 'packages': packages, 'apps': apps, 'shared_patch': shared['library-19.0.5.tar.gz'],
+                        'sources': sources, 'packages': packages, 'apps': app_inputs, 'shared_patch': shared['library-19.0.5.tar.gz'],
                         'profile_generator': shared['generate-tklbam-profile'], 'aptconf_tag': shared['aptconf-tag']}
+            if private_apt:
+                name = private_apt['path']
+                (directory / name).hardlink_to(common / name)
+                manifest['private_apt'] = private_apt
             path = directory / 'hotfix.json'
             write(path, manifest)
             plan = directory / 'plan.json'
-            write(plan, [{'app': app, 'source_ami': row['source_ami']} for app, row in apps.items()])
+            write(plan, [{'app': app, 'source_ami': row['source_ami']} for app, row in app_inputs.items()])
             HOTFIX['load'](path)
-            return region, {'technical_release': technical, 'app_count': len(apps),
+            return region, {'technical_release': technical, 'app_count': len(app_inputs),
                             'manifest_sha256': HOTFIX['sha'](path), 'plan_sha256': HOTFIX['sha'](plan)}
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            regions = dict(pool.map(packet, enumerate(REGIONS, 10)))
+            selected = [row for row in enumerate(REGIONS, 10) if row[1] in regions]
+            region_receipts = dict(pool.map(packet, selected))
         write(stage / 'index.json', {'release': '19.0.5', 'controller_main': controller,
                                     'release_main': args.release_main, 'predecessors_sha256': HOTFIX['sha'](args.predecessors),
                                     'catalog_sha256': HOTFIX['sha'](args.catalog), 'packages_sha256': HOTFIX['sha'](args.packages),
-                                    'shared_patch_sha256': shared['library-19.0.5.tar.gz']['sha256'], 'regions': regions})
+                                    'shared_patch_sha256': shared['library-19.0.5.tar.gz']['sha256'], 'regions': region_receipts})
         stage.rename(output)
-    print('Prepared', len(inventory), 'frozen Hub inputs in', output)
+    print('Prepared', len(apps) * len(regions), 'frozen Hub inputs in', output)
 
 
 def main():
@@ -175,6 +193,9 @@ def main():
         cli.add_argument('--' + option, required=True, type=Path)
     cli.add_argument('--inventory-only', action='store_true')
     cli.add_argument('--packages', type=Path)
+    cli.add_argument('--private-apt', type=Path, help='build-only transport matching a verified private package receipt')
+    cli.add_argument('--apps', help='comma-separated app subset')
+    cli.add_argument('--regions', help='comma-separated region subset')
     cli.add_argument('--output', type=Path)
     cli.add_argument('--controller-main')
     cli.add_argument('--release-main')

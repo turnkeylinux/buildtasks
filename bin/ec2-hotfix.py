@@ -19,7 +19,9 @@ PIN_PATH = 'library-19.0-hotfix/conf/packages.json'
 REGIONAL_RELEASE = '19.0.5'
 REGIONAL_PATCH = 'library-19.0.5'
 REGIONAL_PIN_PATH = REGIONAL_PATCH + '/conf/packages.json'
-REGIONAL_PACKAGES = {'inithooks', 'turnkey-hub', 'confconsole', 'webmin-tklbam', 'webmin-turnkey'}
+REGIONAL_PACKAGES = {'inithooks', 'turnkey-hub', 'confconsole', 'tklbam', 'webmin-tklbam', 'webmin-turnkey'}
+PRIVATE_APT_ARCHIVE = 'candidate-apt.tar.gz'
+PRIVATE_APT_KEYRING = Path('usr/share/keyrings/tkl-archive-keyring.gpg')
 
 
 def committed_patch(repo, revision):
@@ -71,7 +73,7 @@ def installed_1905_packages(packages, listing):
         name, version, status = line.split('\t')
         if status == 'install ok installed':
             installed[name] = version
-    expected = {'inithooks', 'confconsole'} | (set(installed) & REGIONAL_PACKAGES)
+    expected = {'inithooks', 'confconsole', 'tklbam'} | (set(installed) & REGIONAL_PACKAGES)
     if {'webmin', 'turnkey-hub'} <= set(installed):
         expected.update(('webmin-tklbam', 'webmin-turnkey'))
     versions = {name: packages[name]['version'] for name in sorted(expected)}
@@ -129,6 +131,39 @@ def asset_path(base, item):
     require(path.is_relative_to(base.resolve()) and path.is_file(), 'missing or escaped hotfix asset')
     require(sha(path) == item['sha256'], 'hotfix asset hash differs: ' + item['path'])
     return path
+
+
+def private_apt_archive(base, info):
+    require(info.get('path') == PRIVATE_APT_ARCHIVE and set(info) == {
+        'path', 'sha256', 'bytes', 'keyring_sha256', 'inrelease_sha256',
+    }, 'invalid private APT transport metadata')
+    require(all(re.fullmatch(r'[0-9a-f]{64}', info[key])
+                for key in ('sha256', 'keyring_sha256', 'inrelease_sha256')), 'invalid private APT transport hash')
+    archive = asset_path(base, info)
+    require(archive.stat().st_size == info['bytes'], 'private APT transport size differs')
+    return archive
+
+
+def stage_private_apt(root, manifest, destination):
+    manifest = Path(manifest).resolve()
+    info = json.loads(manifest.read_bytes())['private_apt']
+    archive_path = private_apt_archive(manifest.parent, info)
+    keyring = Path(root) / PRIVATE_APT_KEYRING
+    require(sha(keyring) == info['keyring_sha256'], 'stock APT keyring differs from the private receipt')
+    destination = Path(destination)
+    with tarfile.open(archive_path, 'r:gz') as archive:
+        seen = set()
+        for member in archive.getmembers():
+            name = Path(member.name)
+            require(name not in seen and not name.is_absolute() and '..' not in name.parts and name.parts and
+                    name.parts[0] in ('repository', 'keyrings') and (member.isfile() or member.isdir()),
+                    'unexpected private APT archive member')
+            seen.add(name)
+        archive.extractall(destination, filter='data')
+    require(sha(destination / 'keyrings' / keyring.name) == info['keyring_sha256'],
+            'private APT transport keyring differs')
+    require(sha(destination / 'repository/dists/trixie/InRelease') == info['inrelease_sha256'],
+            'private APT InRelease differs')
 
 
 def load(path):
@@ -192,6 +227,9 @@ def load(path):
     for item in assets(data):
         require(item['source_main'] in commits, 'asset is outside frozen source revisions')
         asset_path(path.parent, item)
+    if 'private_apt' in data:
+        require(regional, 'private APT staging requires the regional hotfix')
+        private_apt_archive(path.parent, data['private_apt'])
     return data
 
 
@@ -204,6 +242,9 @@ def freeze(source, destination):
         target = destination / item['path']
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(asset_path(source.parent, item), target)
+    if 'private_apt' in data:
+        archive = private_apt_archive(source.parent, data['private_apt'])
+        shutil.copyfile(archive, destination / archive.name)
     target = destination / 'hotfix.json'
     target.write_bytes(source.read_bytes())
     return target
@@ -307,7 +348,8 @@ def profile(root, manifest, app, output):
     factory(root)
     require(not any((root / name).exists() or (root / name).is_symlink() for name in
         ('tmp/tklpatch', 'etc/resolv.conf.bak', '.refresh-policy', '.refresh-policy-present',
-         '.refresh-resolver', '.refresh-resolver-present')), 'patch cleanup is incomplete before profile')
+         '.refresh-resolver', '.refresh-resolver-present', 'run/tkl-release-apt',
+         'etc/apt/sources.list.d/turnkey-release-candidate.list')), 'patch cleanup is incomplete before profile')
     identity = 'turnkey-' + app + '-' + data['technical_release'] + '-trixie-amd64'
     require((root / 'etc/turnkey_version').read_text().strip() == identity, 'wrong profile identity')
     output.mkdir(parents=True, exist_ok=True)
@@ -357,7 +399,7 @@ def profile(root, manifest, app, output):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['install', 'profile'])
+    parser.add_argument('action', choices=['install', 'profile', 'stage-apt'])
     parser.add_argument('root')
     parser.add_argument('manifest')
     parser.add_argument('app')
@@ -365,6 +407,9 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.action == 'install':
         install(args.root, args.manifest, args.app)
-    else:
+    elif args.action == 'profile':
         require(args.output, 'profile requires --output')
         profile(args.root, args.manifest, args.app, args.output)
+    else:
+        require(args.output, 'stage-apt requires --output')
+        stage_private_apt(args.root, args.manifest, args.output)

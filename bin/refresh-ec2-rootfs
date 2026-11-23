@@ -11,8 +11,9 @@ batch=${3:?batch required}
 hotfix=${4:-}
 profile_output=${5:-}
 release=
+private_apt=0
 if [[ -f $hotfix ]]; then
-    release=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' "$hotfix")
+    read -r release private_apt < <(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d["release"], int("private_apt" in d))' "$hotfix")
 fi
 [[ $volume =~ ^vol-[a-f0-9]+$ && $app =~ ^[a-z0-9-]+$ && $batch =~ ^[a-zA-Z0-9-]+$ ]]
 root=/mnt/refresh-$app
@@ -35,7 +36,25 @@ resolver=$root/etc/resolv.conf
 policy_changed=false
 resolver_changed=false
 apt_proxy_override=
+private_apt_mount=
+private_apt_source=
+private_apt_tree=
 restore_files() {
+    if [[ -n ${private_apt_source:-} ]]; then
+        rm -f "$private_apt_source"
+        private_apt_source=
+    fi
+    if [[ -n ${private_apt_mount:-} ]]; then
+        if mountpoint -q "$private_apt_mount"; then
+            umount "$private_apt_mount"
+        fi
+        rmdir "$private_apt_mount"
+        private_apt_mount=
+    fi
+    if [[ -n ${private_apt_tree:-} ]]; then
+        rm -r "$private_apt_tree"
+        private_apt_tree=
+    fi
     if [[ -n $apt_proxy_override ]]; then
         rm -f "$apt_proxy_override"
         apt_proxy_override=
@@ -92,6 +111,19 @@ mount -t sysfs sysfs "$root/sys"
 mount -t tmpfs tmpfs "$root/run"
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
+if [[ $private_apt == 1 ]]; then
+    [[ $release == 19.0.5 ]]
+    candidate_source=$root/etc/apt/sources.list.d/turnkey-release-candidate.list
+    candidate_mount=$root/run/tkl-release-apt
+    [[ ! -e $candidate_source && ! -L $candidate_source && ! -e $candidate_mount && ! -L $candidate_mount ]]
+    private_apt_tree=$(mktemp -d --tmpdir="$(dirname "$hotfix")" candidate-apt.XXXXXX)
+    python3 "$(dirname "$hotfix")/ec2-hotfix.py" stage-apt "$root" "$hotfix" "$app" --output "$private_apt_tree"
+    mkdir "$candidate_mount"
+    private_apt_mount=$candidate_mount
+    mount -o bind,ro "$private_apt_tree/repository" "$private_apt_mount"
+    private_apt_source=$candidate_source
+    printf '%s\n' 'deb [signed-by=/usr/share/keyrings/tkl-archive-keyring.gpg] file:/run/tkl-release-apt trixie main' > "$private_apt_source"
+fi
 if [[ $release != 19.0.5 ]]; then
     chroot "$root" apt-get -o Acquire::http::Proxy=DIRECT -o Acquire::https::Proxy=DIRECT -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
     chroot "$root" apt-get -o Acquire::http::Proxy=DIRECT -o Acquire::https::Proxy=DIRECT -y --no-remove dist-upgrade \
