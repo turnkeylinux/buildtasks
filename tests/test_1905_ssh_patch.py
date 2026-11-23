@@ -74,9 +74,9 @@ class SecurityUpdateTests(unittest.TestCase):
 
 class HotfixPackageTests(unittest.TestCase):
     def test_installs_new_webmin_module_on_hub_capable_webmin_image(self):
-        old = {'webmin': '2.660', 'turnkey-hub': '2.3.10', 'webmin-tklbam': '1.2.7'}
+        old = {'webmin': '2.660', 'turnkey-hub': '2.3.10', 'hubdns': '1.5.0', 'webmin-tklbam': '1.2.7'}
         updated = {'inithooks': '2.3.11', 'confconsole': '2.2.8', 'tklbam': '1.5.8', 'turnkey-hub': '2.3.11',
-                   'webmin-tklbam': '1.2.8', 'webmin-turnkey': '1.2.8'}
+                   'hubdns': '1.5.1', 'webmin-tklbam': '1.2.8', 'webmin-turnkey': '1.2.8'}
         with mock_patch.object(patch, 'installed_versions', side_effect=[old, updated]), \
              mock_patch.object(patch, 'run') as run:
             patch.install_hotfix_packages()

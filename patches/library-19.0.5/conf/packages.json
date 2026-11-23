@@ -3,6 +3,7 @@
   "confconsole": {"minimum_version": "2.2.8"},
   "tklbam": {"minimum_version": "1.5.8"},
   "turnkey-hub": {"minimum_version": "2.3.11", "when_present": ["turnkey-hub"]},
+  "hubdns": {"minimum_version": "1.5.1", "when_present": ["hubdns"]},
   "webmin-tklbam": {"minimum_version": "1.2.8", "when_present": ["webmin", "turnkey-hub"]},
   "webmin-turnkey": {"minimum_version": "1.2.8", "when_present": ["webmin", "turnkey-hub"]}
 }

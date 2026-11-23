@@ -23,7 +23,7 @@ REGION = 'us-west-2'
 PINS = {name: {'version': version, 'sha256': f'{i:064x}', 'source_main': COMMIT}
         for i, (name, version) in enumerate([
             ('inithooks', '2.3.11'), ('turnkey-hub', '2.3.11'), ('confconsole', '2.2.9'), ('tklbam', '1.5.8'),
-            ('webmin-tklbam', '1.2.8'), ('webmin-turnkey', '1.2.8')])}
+            ('hubdns', '1.5.1'), ('webmin-tklbam', '1.2.8'), ('webmin-turnkey', '1.2.8')])}
 
 
 class RegionalInputTest(unittest.TestCase):
@@ -98,8 +98,11 @@ class RegionalInputTest(unittest.TestCase):
                      'tklbam\t1.5.8\tinstall ok installed\n')
         self.assertEqual(hotfix.installed_1905_packages(PINS, mandatory),
                          {'inithooks': '2.3.11', 'confconsole': '2.2.9', 'tklbam': '1.5.8'})
+        with_dns = mandatory + 'hubdns\t1.5.1\tinstall ok installed\n'
+        self.assertEqual(hotfix.installed_1905_packages(PINS, with_dns)['hubdns'], '1.5.1')
         hub = mandatory + 'webmin\t2.660\tinstall ok installed\nturnkey-hub\t2.3.11\tinstall ok installed\n'
-        for unsupported in (hub, mandatory.replace('2.2.9', '2.2.10'), mandatory.replace('1.5.8', '1.5.7')):
+        for unsupported in (hub, mandatory.replace('2.2.9', '2.2.10'), mandatory.replace('1.5.8', '1.5.7'),
+                            with_dns.replace('1.5.1', '1.5.0')):
             with self.assertRaisesRegex(ValueError, 'exact 19.0.5 package versions'):
                 hotfix.installed_1905_packages(PINS, unsupported)
 

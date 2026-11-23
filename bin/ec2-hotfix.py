@@ -19,7 +19,7 @@ PIN_PATH = 'library-19.0-hotfix/conf/packages.json'
 REGIONAL_RELEASE = '19.0.5'
 REGIONAL_PATCH = 'library-19.0.5'
 REGIONAL_PIN_PATH = REGIONAL_PATCH + '/conf/packages.json'
-REGIONAL_PACKAGES = {'inithooks', 'turnkey-hub', 'confconsole', 'tklbam', 'webmin-tklbam', 'webmin-turnkey'}
+REGIONAL_PACKAGES = {'inithooks', 'turnkey-hub', 'confconsole', 'tklbam', 'hubdns', 'webmin-tklbam', 'webmin-turnkey'}
 PRIVATE_APT_ARCHIVE = 'candidate-apt.tar.gz'
 PRIVATE_APT_KEYRING = Path('usr/share/keyrings/tkl-archive-keyring.gpg')
 
