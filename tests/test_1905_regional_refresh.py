@@ -91,7 +91,9 @@ class RegionalInputTest(unittest.TestCase):
         module.verify_regional_scope(valid, 'marketplace', 'us-east-1')
         data['technical_release'] = '19.0.5.21'
         self.load(data)
-        data['technical_release'] = '19.0.5.22'
+        data['technical_release'] = '19.0.5.29'
+        self.load(data)
+        data['technical_release'] = '19.0.5.30'
         with self.assertRaisesRegex(ValueError, 'dedicated source region and identity'):
             self.load(data)
         data['technical_release'] = '19.0.5.20'
