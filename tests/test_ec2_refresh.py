@@ -916,8 +916,17 @@ class HotfixInputTest(unittest.TestCase):
         refresh, calls = self.worker_tool_fixture(('zerofree',))
         refresh.channel = 'marketplace'
         refresh.hotfix = {**self.data, 'release': '19.0.5'}
+        original = refresh.ssh
+        scripts = []
+        def ssh(ip, command, **kwargs):
+            if command == 'bash -s': scripts.append(kwargs.get('input', ''))
+            return original(ip, command, **kwargs)
+        refresh.ssh = ssh
         refresh.prepare_worker({'ip': 'fixture'})
         self.assertIn('bash -s', calls)
+        script, = scripts
+        self.assertIn('systemctl is-active --quiet inithooks.service', script)
+        self.assertIn('DPkg::Lock::Timeout=180', script)
         self.assertTrue(any(command.startswith('cat >') for command in calls))
 
     def test_both_worker_tools_allow_normal_asset_staging(self):

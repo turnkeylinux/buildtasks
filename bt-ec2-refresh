@@ -325,6 +325,11 @@ class Refresh:
                 # The retained Core worker base does not ship the build tool.
                 # Use the already-qualified public TKLPatch package on fresh workers.
                 bootstrap = """set -eu
+for attempt in $(seq 1 36); do
+    systemctl is-active --quiet inithooks.service || break
+    sleep 5
+done
+! systemctl is-active --quiet inithooks.service
 test ! -d /home/admin/src/tklpatch
 sudo -n test ! -d /root/src/tklpatch
 sudo -n apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false update
@@ -334,7 +339,7 @@ trap 'rm -r "$work"' EXIT
 cd "$work"
 apt-get -o APT::Get::AllowUnauthenticated=false download tklpatch=0.95
 echo '099a37b761c4741ffaa4681c6ade12f2bc9b796660e2d547c09db14cdfe6aab2  tklpatch_0.95_all.deb' | sha256sum -c
-sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove -o APT::Get::AllowUnauthenticated=false install ./tklpatch_0.95_all.deb
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove -o DPkg::Lock::Timeout=180 -o APT::Get::AllowUnauthenticated=false install ./tklpatch_0.95_all.deb
 test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
 """
                 result = self.ssh(worker['ip'], 'bash -s', input=bootstrap + qualified + '\n', timeout=240)
