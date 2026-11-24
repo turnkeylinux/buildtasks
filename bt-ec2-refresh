@@ -144,8 +144,9 @@ def ec2_client_token(value):
 
 def verify_regional_scope(manifest, channel, region):
     if manifest and manifest['release'] == hotfix.REGIONAL_RELEASE:
-        if channel != 'hub' or manifest['region'] != region:
-            raise ValueError('19.0.5 requires a Hub batch in the manifest region')
+        expected_channel = manifest.get('channel', 'hub')
+        if channel != expected_channel or manifest['region'] != region:
+            raise ValueError('19.0.5 requires a matching Hub batch or Marketplace batch in the manifest region')
 
 
 def root_snapshot(image):
@@ -612,7 +613,9 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
 
     def register_regional_ami(self, item, request):
         """Recover registration by its unique regional name and exact snapshot."""
-        tags = self.tags(item['app'], 'release') + [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]
+        tags = self.tags(item['app'], 'release')
+        if self.channel == 'hub':
+            tags += [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]
         expected = {tag['Key']: tag['Value'] for tag in tags}
         name = request['Name']
 
@@ -624,6 +627,8 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 return None
             image = found[0]
             actual = {tag['Key']: tag['Value'] for tag in image.get('Tags', [])}
+            if self.channel == 'marketplace' and 'TurnKeyHubCatalog' in actual:
+                raise ValueError('Marketplace candidate must not be tagged as a Hub catalog image')
             if (image['Name'] != name or image.get('OwnerId') != self.resources['account']
                     or image.get('Public') is not False or image['State'] not in ('pending', 'available')
                     or image['Architecture'] != request['Architecture']
@@ -653,6 +658,11 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 raise ValueError('Regional Hub source and replacement must be private')
             return {json.dumps(value, sort_keys=True): value for value in values}
 
+        if self.channel == 'marketplace':
+            actual = grants(item['ami'])
+            if actual:
+                raise ValueError('Marketplace candidate must not inherit Hub customer grants')
+            return {'ami': item['ami'], 'marketplace_private': True, 'preserved_grant_count': 0}
         expected = grants(item['source_ami'])
 
         def candidate_grants():
@@ -807,7 +817,7 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         name = 'turnkey-' + app + '-' + technical + '-hotfix-r' + str(self.resources.get('generation', 1))
         if (candidate['Name'] != name or candidate['Public'] is not False or candidate['Architecture'] != 'x86_64'
                 or candidate['RootDeviceName'] != images[source]['RootDeviceName']
-                or not (tags | {'TurnKeyHubCatalog': 'v19'}).items() <= candidate_tags.items()
+                or not (tags | ({'TurnKeyHubCatalog': 'v19'} if self.channel == 'hub' else {})).items() <= candidate_tags.items()
                 or not tags.items() <= snapshot_tags.items()):
             raise ValueError('AMI or snapshot does not belong to this Hub candidate')
 
@@ -1255,6 +1265,8 @@ def prepare(args):
         ent = catalog.describe_entity(Catalog='AWSMarketplace', EntityId=row['product_id'])
         data = ent.get('DetailsDocument') or json.loads(ent['Details'])
         if manifest:
+            if regional:
+                verify_hub_source(image, row['app'], frozen['source_snapshot'], old['account'])
             version = next((v for v in data['Versions'] if v['VersionTitle'] == row['old_version']), None)
             if not version or not any(o['Id'] == row['delivery']['Id'] for o in version['DeliveryOptions']):
                 raise ValueError('Frozen delivery is absent from current Marketplace product')

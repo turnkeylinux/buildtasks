@@ -383,6 +383,7 @@ class RetainedBootTest(unittest.TestCase):
         refresh.hotfix_path = refresh.state / 'hotfix.json'
         refresh.hotfix_path.write_text('retained manifest\n')
         refresh.resources = {'channel': 'hub', 'account': 'owned'}
+        refresh.channel = 'hub'
         refresh.batch = 'original-batch'
         refresh.boot_controller_main = 'b' * 40
         frozen = {'source_ami': 'ami-source', 'source_snapshot': 'snap-source', 'source_main': 'a' * 40}

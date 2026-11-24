@@ -83,6 +83,22 @@ class RegionalInputTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected 19.0.4 Hub build'):
             self.load(wrong)
 
+    def test_marketplace_source_is_pinned_to_the_released_us_east_hub_image(self):
+        data = copy.deepcopy(self.data)
+        data.update(channel='marketplace', region='us-east-1', technical_release='19.0.5.20')
+        data['apps']['core']['source_identity'] = 'turnkey-core-19.0.5.17-trixie-amd64'
+        valid = self.load(data)
+        module.verify_regional_scope(valid, 'marketplace', 'us-east-1')
+        with self.assertRaisesRegex(ValueError, 'matching'):
+            module.verify_regional_scope(valid, 'hub', 'us-east-1')
+        data['apps']['core']['source_identity'] = 'turnkey-core-19.0.3.12-trixie-amd64'
+        with self.assertRaisesRegex(ValueError, 'Marketplace source identity'):
+            self.load(data)
+        data['apps']['core']['source_identity'] = 'turnkey-core-19.0.5.17-trixie-amd64'
+        data['region'] = 'us-west-2'
+        with self.assertRaisesRegex(ValueError, 'dedicated source region'):
+            self.load(data)
+
     def test_mounted_source_identity_is_checked_before_applying_patch(self):
         self.load()
         root = self.state / 'root'
@@ -146,6 +162,7 @@ class RegionalSnapshotTest(unittest.TestCase):
         refresh.region = REGION
         refresh.batch = 'fixture-batch'
         refresh.resources = {'channel': 'hub', 'account': ACCOUNT}
+        refresh.channel = 'hub'
         refresh.ec2 = Mock()
         refresh.snapshot_ec2 = Mock()
         refresh.volume = Mock(return_value={'State': 'available'})
@@ -254,6 +271,32 @@ class RegionalSnapshotTest(unittest.TestCase):
         image['BlockDeviceMappings'][0]['Ebs']['SnapshotId'] = 'snap-badc'
         with self.assertRaisesRegex(ValueError, 'outside the exact regional'):
             refresh.register_regional_ami(self.item, request)
+
+    def test_marketplace_registration_rejects_hub_catalog_tag(self):
+        refresh = self.refresh
+        refresh.channel = 'marketplace'
+        image = {**self.ami, 'ImageId': 'ami-dcba', 'Name': 'turnkey-core-19.0.5.20-hotfix-r1',
+                 'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'SnapshotId': 'snap-dcba'}}],
+                 'Tags': refresh.tags('core', 'release') + [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]}
+        request = {key: image[key] for key in ('Name', 'Architecture', 'RootDeviceName')}
+        refresh.ec2.describe_images.return_value = {'Images': [image]}
+        with self.assertRaisesRegex(ValueError, 'must not be tagged'):
+            refresh.register_regional_ami(self.item, request)
+        image['Tags'].pop()
+        self.assertEqual(refresh.register_regional_ami(self.item, request), 'ami-dcba')
+
+    def test_marketplace_candidate_never_copies_hub_customer_grants(self):
+        refresh = self.refresh
+        refresh.channel = 'marketplace'
+        refresh.ec2.describe_image_attribute.return_value = {'LaunchPermissions': []}
+        proof = refresh.verify_regional_launch_grants({**self.item, 'ami': 'ami-dcba'})
+        self.assertTrue(proof['marketplace_private'])
+        refresh.ec2.modify_image_attribute.assert_not_called()
+        self.assertEqual(refresh.ec2.describe_image_attribute.call_count, 1)
+        refresh.ec2.describe_image_attribute.return_value = {'LaunchPermissions': [{'UserId': '123456789012'}]}
+        with self.assertRaisesRegex(ValueError, 'must not inherit'):
+            refresh.verify_regional_launch_grants({**self.item, 'ami': 'ami-dcba'})
+        refresh.ec2.modify_image_attribute.assert_not_called()
 
     def test_launch_permissions_preserve_private_grants_and_have_readback(self):
         refresh = self.refresh
