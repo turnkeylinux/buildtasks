@@ -163,13 +163,12 @@ source AMI and root snapshot before allocating workers. Run the regional
 batches in parallel and publish the exported profiles before resuming for boot
 verification. Each verified regional result supplies the AMI for catalog cutover.
 
-The controller takes an EBS snapshot of the detached patched volume in the
-same region and retains the source, snapshot, registration, boot and launch
-permission evidence. If a snapshot response is lost, resume in the same
-batch with its retained `APP-local-snapshot.json`. The controller recovers the
-snapshot by volume and batch tags. A definitive EC2 rejection records
-`REJECTED` and allows a fresh request in the same batch after the issue clears.
-Investigate an unresolved `REQUESTED` receipt before starting a new candidate.
+The controller exports a sparse snapshot from the unmounted patched volume in
+the same region, skipping zero-filled blocks. It retains the source, snapshot,
+registration, boot and launch permission evidence. A completed export can
+resume from `APP-sparse-snapshot.json` without another snapshot. Investigate an
+interrupted export and its recorded snapshot before retrying. Existing batches
+with `APP-local-snapshot.json` resume their original regional snapshot path.
 The replacement's private launch permissions must match its source exactly.
 
 ## Cleanup

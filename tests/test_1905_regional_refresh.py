@@ -158,6 +158,34 @@ class RegionalSnapshotTest(unittest.TestCase):
                      'original': self.ami, 'hotfix_manifest_sha256': 'a' * 64}
         self.proof = refresh.state / 'core-local-snapshot.json'
 
+    def test_new_regional_snapshot_uses_sparse_export_and_resumes_completed_receipt(self):
+        refresh = self.refresh
+        refresh.ebs = Mock()
+        refresh.collect_profile = Mock(return_value={'root_marker_sha256': 'a' * 64})
+        refresh.ssh_arguments = Mock(return_value=['ssh', 'worker'])
+        worker = {'id': 'i-worker', 'ip': '192.0.2.1'}
+        refresh.volume = Mock(return_value={'State': 'available', 'Size': 10,
+                                            'Attachments': [{'InstanceId': 'i-worker', 'State': 'attached'}]})
+        result = {'snapshot': 'snap-sparse', 'source_volume': 'vol-dcba',
+                  'volume_size': 10, 'status': 'COMPLETION_REQUESTED'}
+        item = {key: value for key, value in self.item.items() if key != 'snapshot'}
+        with patch.object(module.sparse, 'create_snapshot', return_value=result) as create:
+            self.assertEqual(refresh.complete_patch({}, item, worker)['snapshot'], 'snap-sparse')
+        create.assert_called_once()
+        refresh.snapshot_ec2.create_snapshot.assert_not_called()
+
+        sparse_path = refresh.state / 'core-sparse-snapshot.json'
+        sparse_path.write_text(json.dumps(result))
+        item.pop('snapshot')
+        with patch.object(module.sparse, 'create_snapshot', return_value=result) as create:
+            self.assertEqual(refresh.complete_patch({}, item, worker)['snapshot'], 'snap-sparse')
+        create.assert_called_once()
+
+        sparse_path.write_text(json.dumps({**result, 'status': 'STREAMING'}))
+        item.pop('snapshot')
+        with self.assertRaisesRegex(ValueError, 'streaming source binding differs'):
+            refresh.complete_patch({}, item, worker)
+
     def test_rejects_wrong_root_or_owner(self):
         module.verify_hub_source(self.ami, 'core', 'snap-1234', ACCOUNT)
         for wrong in ({**self.ami, 'Public': True}, {**self.ami, 'OwnerId': 'foreign'},

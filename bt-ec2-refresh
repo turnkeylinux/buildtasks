@@ -237,8 +237,7 @@ class Refresh:
         if self.regional_hotfix():
             # CreateSnapshot lacks a client token. Resume via the scoped receipt.
             self.snapshot_ec2 = session.client('ec2', config=Config(retries={'total_max_attempts': 1}, max_pool_connections=16))
-        else:
-            self.ebs = session.client('ebs', config=Config(retries={'max_attempts': 5}, max_pool_connections=16))
+        self.ebs = session.client('ebs', config=Config(signature_version='v4', retries={'max_attempts': 5}, max_pool_connections=16))
         self.catalog = (session.client('marketplace-catalog', config=Config(
             retries={'mode': 'adaptive', 'max_attempts': 10}, max_pool_connections=32))
             if self.channel == 'marketplace' else None)
@@ -572,7 +571,10 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             item['root_marker_sha256'] = item['profile']['root_marker_sha256']
             save(path, item)
         attached = self.volume(vid)['Attachments']
-        if self.regional_hotfix():
+        # Finish previously started regional CreateSnapshot jobs using their original
+        # receipt. New candidates use the sparse exporter in their own region.
+        legacy = self.state / (app + '-local-snapshot.json')
+        if self.regional_hotfix() and legacy.exists():
             if any(entry['InstanceId'] != worker['id'] for entry in attached):
                 raise ValueError('Regional volume is attached to another worker')
             if attached:
@@ -588,14 +590,23 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             wait_until(lambda: any(a['State'] == 'attached' for a in self.volume(vid)['Attachments']), 120)
         elif any(a['InstanceId'] != worker['id'] for a in attached):
             raise RuntimeError('Snapshot source volume is attached to another worker')
-        snapshot = sparse.create_snapshot(self.ebs, self.ssh_arguments(worker['ip']), vid,
-            self.volume(vid)['Size'], self.batch + ' ' + app, self.tags(app, 'release'),
-            self.state / (app + '-sparse-snapshot.json'))
-        snap = {'SnapshotId': snapshot['snapshot']}
-        item['snapshot'] = snap['SnapshotId']; item['status'] = 'SNAPSHOTTING'; save(path, item)
+        sparse_path = self.state / (app + '-sparse-snapshot.json')
+        if sparse_path.exists() and not self.regional_hotfix():
+            snapshot = json.loads(sparse_path.read_text())
+            if (snapshot.get('source_volume') != vid or snapshot.get('status') != 'COMPLETION_REQUESTED'
+                    or snapshot.get('volume_size') != self.volume(vid)['Size']):
+                raise RuntimeError('Sparse snapshot did not reach a verified completion boundary; inspect before retrying')
+        else:
+            snapshot = sparse.create_snapshot(self.ebs, self.ssh_arguments(worker['ip']), vid,
+                self.volume(vid)['Size'], self.batch + ' ' + app, self.tags(app, 'release'), sparse_path,
+                regional_upload=self.regional_hotfix(), ec2=self.ec2 if self.regional_hotfix() else None,
+                source_binding={'region': self.region, 'app': app, 'source_ami': item['source_ami'],
+                                'source_snapshot': root_snapshot(item['original']),
+                                'manifest_sha256': item['hotfix_manifest_sha256']} if self.regional_hotfix() else None)
         for attachment in self.volume(vid)['Attachments']:
             self.ec2.detach_volume(VolumeId=vid, InstanceId=attachment['InstanceId'])
         wait_until(lambda: self.volume(vid)['State'] == 'available', 120)
+        item['snapshot'] = snapshot['snapshot']; item['status'] = 'SNAPSHOTTING'; save(path, item)
         self.log(app, 'snapshot ' + item['snapshot'])
         return item
 
@@ -750,7 +761,7 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
             raise ValueError('Retained candidate requires the same verified public profile')
 
         ami, snapshot = item['ami'], item['snapshot']
-        if self.regional_hotfix():
+        if self.regional_hotfix() and (self.state / (app + '-local-snapshot.json')).exists():
             path = self.state / (app + '-local-snapshot.json')
             proof = json.loads(path.read_text())
             if (ami == source or snapshot == source_snapshot or
@@ -760,15 +771,21 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                         'snapshot': snapshot, 'status': 'CREATED',
                     }.items())):
                 raise ValueError('Retained regional snapshot does not match the staged candidate')
-            versions = hotfix.installed_1905_packages(self.hotfix['packages'], (profile_dir / 'packages.tsv').read_text())
-            if (profile.get('region') != self.region or profile.get('source_snapshot') != source_snapshot
-                    or profile.get('installed_hotfix_packages') != versions):
-                raise ValueError('Retained regional profile or exact package inventory differs')
         else:
             sparse_state = json.loads((self.state / (app + '-sparse-snapshot.json')).read_text())
             if (ami == source or snapshot == source_snapshot or sparse_state['snapshot'] != snapshot
                     or sparse_state['source_volume'] != item['volume'] or sparse_state['status'] != 'COMPLETION_REQUESTED'):
                 raise ValueError('Retained sparse snapshot does not match the staged candidate')
+        if self.regional_hotfix():
+            if not (self.state / (app + '-local-snapshot.json')).exists():
+                expected = {'region': self.region, 'app': app, 'source_ami': source,
+                            'source_snapshot': source_snapshot, 'manifest_sha256': manifest_sha}
+                if sparse_state.get('source_binding') != expected:
+                    raise ValueError('Retained sparse snapshot source binding differs')
+            versions = hotfix.installed_1905_packages(self.hotfix['packages'], (profile_dir / 'packages.tsv').read_text())
+            if (profile.get('region') != self.region or profile.get('source_snapshot') != source_snapshot
+                    or profile.get('installed_hotfix_packages') != versions):
+                raise ValueError('Retained regional profile or exact package inventory differs')
 
         images = {value['ImageId']: value for value in
                   self.ec2.describe_images(ImageIds=[source, ami], Owners=['self'])['Images']}
