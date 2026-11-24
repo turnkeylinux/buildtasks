@@ -194,16 +194,8 @@ def load(path):
         require(re.fullmatch('ami-[a-f0-9]+', row['source_ami']), 'missing frozen source AMI')
         require(re.fullmatch('snap-[a-f0-9]+', row['source_snapshot']), 'missing frozen source snapshot')
         if regional:
-            channel = data.get('channel', 'hub')
-            require(channel in ('hub', 'marketplace'), 'invalid 19.0.5 channel')
-            if channel == 'marketplace':
-                require(data.get('region') == 'us-east-1' and re.fullmatch(r'19\.0\.5\.2[0-9]', technical),
-                        'Marketplace images require the dedicated source region and identity')
-                expected = f'turnkey-{app}-19.0.5.17-trixie-amd64'
-                require(row.get('source_identity') == expected, 'Marketplace source identity must match the released US East Hub build')
-            else:
-                require(row.get('source_identity') == f'turnkey-{app}-19.0.4.3-trixie-amd64',
-                        'regional source identity must be the expected 19.0.4 Hub build')
+            require(row.get('source_identity') == f'turnkey-{app}-19.0.4.3-trixie-amd64',
+                    'regional source identity must be the expected 19.0.4 Hub build')
         commits.append(row['source_main'])
         require('core' in row['profile_conf'] and (app == 'core' or app in row['profile_conf']), 'missing canonical profile configuration')
         for name in row['profile_conf']:
@@ -302,7 +294,7 @@ def install(root, manifest, app):
     factory(root)
     if data['release'] == REGIONAL_RELEASE:
         require((root / 'etc/turnkey_version').read_text().strip() == row['source_identity'],
-                'mounted root differs from the frozen source identity')
+                'mounted root differs from the frozen 19.0.4 source identity')
     fix_stock_admins_permissions(root)
     output = run(['tklpatch-apply', root, asset_path(manifest.parent, data['shared_patch'])])
     if data['release'] == REGIONAL_RELEASE:

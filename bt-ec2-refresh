@@ -144,9 +144,8 @@ def ec2_client_token(value):
 
 def verify_regional_scope(manifest, channel, region):
     if manifest and manifest['release'] == hotfix.REGIONAL_RELEASE:
-        expected_channel = manifest.get('channel', 'hub')
-        if channel != expected_channel or manifest['region'] != region:
-            raise ValueError('19.0.5 requires a matching Hub batch or Marketplace batch in the manifest region')
+        if channel != 'hub' or manifest['region'] != region:
+            raise ValueError('19.0.5 requires a Hub batch in the manifest region')
 
 
 def root_snapshot(image):
@@ -220,9 +219,8 @@ class Refresh:
         self.hotfix_path = self.state / manifest if manifest else None
         self.hotfix = hotfix.load(self.hotfix_path) if manifest and not cleanup else None
         verify_regional_scope(self.hotfix, self.channel, self.region)
-        if args.action == 'boot-verify' and (not self.hotfix or len(self.rows) != 1 or
-                (self.channel != 'hub' and not self.regional_hotfix())):
-            raise ValueError('Boot verification requires one frozen Hub or regional Marketplace candidate')
+        if args.action == 'boot-verify' and (self.channel != 'hub' or not self.hotfix or len(self.rows) != 1):
+            raise ValueError('Boot verification requires one frozen Hub hotfix candidate')
         if args.workers is None:
             args.workers = min(4, max(1, len(self.resources['workers']))) if manifest else 12
         if manifest and not cleanup and not 1 <= args.workers <= 4:
@@ -321,15 +319,10 @@ class Refresh:
         if self.hotfix:
             qualified = 'command -v tklpatch-apply >/dev/null && command -v tklpatch-apply-overlay >/dev/null'
             result = self.ssh(worker['ip'], qualified)
-            if result.returncode and (getattr(self, 'channel', 'marketplace') == 'hub' or self.regional_hotfix()):
+            if result.returncode and getattr(self, 'channel', 'marketplace') == 'hub':
                 # The retained Core worker base does not ship the build tool.
                 # Use the already-qualified public TKLPatch package on fresh workers.
                 bootstrap = """set -eu
-for attempt in $(seq 1 36); do
-    systemctl is-active --quiet inithooks.service || break
-    sleep 5
-done
-! systemctl is-active --quiet inithooks.service
 test ! -d /home/admin/src/tklpatch
 sudo -n test ! -d /root/src/tklpatch
 sudo -n apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false update
@@ -339,12 +332,12 @@ trap 'rm -r "$work"' EXIT
 cd "$work"
 apt-get -o APT::Get::AllowUnauthenticated=false download tklpatch=0.95
 echo '099a37b761c4741ffaa4681c6ade12f2bc9b796660e2d547c09db14cdfe6aab2  tklpatch_0.95_all.deb' | sha256sum -c
-sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove -o DPkg::Lock::Timeout=180 -o APT::Get::AllowUnauthenticated=false install ./tklpatch_0.95_all.deb
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove -o APT::Get::AllowUnauthenticated=false install ./tklpatch_0.95_all.deb
 test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
 """
                 result = self.ssh(worker['ip'], 'bash -s', input=bootstrap + qualified + '\n', timeout=240)
                 if result.returncode:
-                    raise RuntimeError('Could not install qualified TKLPatch on regional worker: ' + result.stderr)
+                    raise RuntimeError('Could not install qualified TKLPatch on Hub worker: ' + result.stderr)
             if result.returncode:
                 raise RuntimeError('Worker requires qualified TKLPatch commands')
         result = self.ssh(worker['ip'], 'command -v zerofree >/dev/null || sudo apt-get -y install zerofree')
@@ -619,9 +612,7 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
 
     def register_regional_ami(self, item, request):
         """Recover registration by its unique regional name and exact snapshot."""
-        tags = self.tags(item['app'], 'release')
-        if self.channel == 'hub':
-            tags += [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]
+        tags = self.tags(item['app'], 'release') + [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}]
         expected = {tag['Key']: tag['Value'] for tag in tags}
         name = request['Name']
 
@@ -633,8 +624,6 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 return None
             image = found[0]
             actual = {tag['Key']: tag['Value'] for tag in image.get('Tags', [])}
-            if self.channel == 'marketplace' and 'TurnKeyHubCatalog' in actual:
-                raise ValueError('Marketplace candidate must not be tagged as a Hub catalog image')
             if (image['Name'] != name or image.get('OwnerId') != self.resources['account']
                     or image.get('Public') is not False or image['State'] not in ('pending', 'available')
                     or image['Architecture'] != request['Architecture']
@@ -664,11 +653,6 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
                 raise ValueError('Regional Hub source and replacement must be private')
             return {json.dumps(value, sort_keys=True): value for value in values}
 
-        if self.channel == 'marketplace':
-            actual = grants(item['ami'])
-            if actual:
-                raise ValueError('Marketplace candidate must not inherit Hub customer grants')
-            return {'ami': item['ami'], 'marketplace_private': True, 'preserved_grant_count': 0}
         expected = grants(item['source_ami'])
 
         def candidate_grants():
@@ -823,7 +807,7 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
         name = 'turnkey-' + app + '-' + technical + '-hotfix-r' + str(self.resources.get('generation', 1))
         if (candidate['Name'] != name or candidate['Public'] is not False or candidate['Architecture'] != 'x86_64'
                 or candidate['RootDeviceName'] != images[source]['RootDeviceName']
-                or not (tags | ({'TurnKeyHubCatalog': 'v19'} if self.channel == 'hub' else {})).items() <= candidate_tags.items()
+                or not (tags | {'TurnKeyHubCatalog': 'v19'}).items() <= candidate_tags.items()
                 or not tags.items() <= snapshot_tags.items()):
             raise ValueError('AMI or snapshot does not belong to this Hub candidate')
 
@@ -931,7 +915,7 @@ mapfile -t kernels < <(dpkg-query -W -f='${Package} ${db:Status-Status}\\n' 'lin
 test "${#kernels[@]}" = 1
 test "${kernels[0]}" = "linux-image-$(uname -r)"
 '''
-            if getattr(self, 'channel', 'marketplace') == 'hub' or self.regional_hotfix():
+            if getattr(self, 'channel', 'marketplace') == 'hub':
                 script += '''
 admin_ssh=$(sshd -T -C user=admin,host=localhost,addr=127.0.0.1)
 grep -qx 'passwordauthentication no' <<< "$admin_ssh"
@@ -1271,8 +1255,6 @@ def prepare(args):
         ent = catalog.describe_entity(Catalog='AWSMarketplace', EntityId=row['product_id'])
         data = ent.get('DetailsDocument') or json.loads(ent['Details'])
         if manifest:
-            if regional:
-                verify_hub_source(image, row['app'], frozen['source_snapshot'], old['account'])
             version = next((v for v in data['Versions'] if v['VersionTitle'] == row['old_version']), None)
             if not version or not any(o['Id'] == row['delivery']['Id'] for o in version['DeliveryOptions']):
                 raise ValueError('Frozen delivery is absent from current Marketplace product')
@@ -1289,8 +1271,6 @@ def prepare(args):
                             ami_description='TurnKey ' + row['app'] + ' ' + manifest['release'] + ' maintenance release',
                             superseded_delivery_ids=frozen.get('superseded_delivery_ids', []),
                             marketplace_regions=row['marketplace_regions'])
-            if regional:
-                rows[-1].update(region=old['region'], source_snapshot=frozen['source_snapshot'])
         save(state / (row['app'] + '-catalog-before.json'), ent)
     save(state / 'plan.json', rows)
     key = state / 'worker-key'
