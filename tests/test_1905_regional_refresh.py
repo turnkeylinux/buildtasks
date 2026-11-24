@@ -99,6 +99,52 @@ class RegionalInputTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'dedicated source region'):
             self.load(data)
 
+    def test_marketplace_prepare_records_frozen_region_and_snapshot(self):
+        from types import SimpleNamespace
+        data = copy.deepcopy(self.data)
+        data.update(channel='marketplace', region='us-east-1', technical_release='19.0.5.20')
+        data['apps']['core']['source_identity'] = 'turnkey-core-19.0.5.17-trixie-amd64'
+        manifest = self.manifest
+        manifest.write_text(json.dumps(data))
+        previous = self.state / 'seed'
+        previous.mkdir()
+        (previous / 'resources.json').write_text(json.dumps({'region': 'us-east-1', 'account': ACCOUNT,
+            'subnet': 'subnet-test', 'worker_ami': 'ami-worker'}))
+        delivery = {'Id': 'delivery-old', 'Instructions': {'Usage': 'instructions'}}
+        plan = self.state / 'plan.json'
+        plan.write_text(json.dumps([{'app': 'core', 'source_ami': 'ami-0123', 'product_id': 'product',
+            'marketplace_regions': ['us-east-1'], 'old_version': '19.0.3', 'delivery': delivery}]))
+        args = SimpleNamespace(from_batch=str(previous), state=str(self.state / 'prepared'), batch='test',
+            apps='core', hotfix_manifest=str(manifest), plan_file=str(plan), cloudtask_root=None, workers=1,
+            sandbox='existing', python2='/fixture/python2', cloudtask='/fixture/cloudtask', pylib='/fixture/pylib')
+        sts, ec2, catalog = Mock(), Mock(), Mock()
+        sts.get_caller_identity.return_value = {'Account': ACCOUNT}
+        image = {'ImageId': 'ami-0123', 'OwnerId': ACCOUNT, 'State': 'available', 'Public': False,
+            'Architecture': 'x86_64', 'RootDeviceName': '/dev/sda1',
+            'BlockDeviceMappings': [{'DeviceName': '/dev/sda1', 'Ebs': {'SnapshotId': 'snap-0123'}}],
+            'Tags': [{'Key': 'TurnKeyHubCatalog', 'Value': 'v19'}, {'Key': 'Appliance', 'Value': 'core'}]}
+        ec2.describe_images.return_value = {'Images': [image]}
+        ec2.describe_snapshots.return_value = {'Snapshots': [{'SnapshotId': 'snap-0123', 'OwnerId': ACCOUNT,
+            'State': 'completed', 'Encrypted': False}]}
+        ec2.import_key_pair.side_effect = RuntimeError('stop before paid allocation')
+        catalog.describe_entity.return_value = {'DetailsDocument': {'Description': {'Visibility': 'Public'},
+            'Versions': [{'VersionTitle': '19.0.3', 'DeliveryOptions': [delivery]}]}}
+        session = Mock()
+        session.client.side_effect = lambda name: {'sts': sts, 'ec2': ec2, 'marketplace-catalog': catalog}[name]
+        def setup(command, **kwargs):
+            if command[0] == 'ssh-keygen':
+                target = Path(command[-1]); target.write_text('key'); target.with_suffix('.pub').write_text('public')
+        with patch.object(module.boto3, 'Session', return_value=session), \
+                patch.object(module.subprocess, 'run', side_effect=setup), \
+                patch.object(module, 'verify_controller_source'), \
+                patch.object(module, 'verify_regional_infrastructure', return_value={'AvailabilityZone': 'us-east-1a'}):
+            with self.assertRaisesRegex(RuntimeError, 'stop before paid allocation'):
+                module.prepare(args)
+        row, = json.loads((self.state / 'prepared/plan.json').read_bytes())
+        self.assertEqual((row['region'], row['source_snapshot']), ('us-east-1', 'snap-0123'))
+        self.assertEqual(row['delivery'], delivery)
+        ec2.run_instances.assert_not_called()
+
     def test_mounted_source_identity_is_checked_before_applying_patch(self):
         self.load()
         root = self.state / 'root'

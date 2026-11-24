@@ -220,8 +220,9 @@ class Refresh:
         self.hotfix_path = self.state / manifest if manifest else None
         self.hotfix = hotfix.load(self.hotfix_path) if manifest and not cleanup else None
         verify_regional_scope(self.hotfix, self.channel, self.region)
-        if args.action == 'boot-verify' and (self.channel != 'hub' or not self.hotfix or len(self.rows) != 1):
-            raise ValueError('Boot verification requires one frozen Hub hotfix candidate')
+        if args.action == 'boot-verify' and (not self.hotfix or len(self.rows) != 1 or
+                (self.channel != 'hub' and not self.regional_hotfix())):
+            raise ValueError('Boot verification requires one frozen Hub or regional Marketplace candidate')
         if args.workers is None:
             args.workers = min(4, max(1, len(self.resources['workers']))) if manifest else 12
         if manifest and not cleanup and not 1 <= args.workers <= 4:
@@ -320,7 +321,7 @@ class Refresh:
         if self.hotfix:
             qualified = 'command -v tklpatch-apply >/dev/null && command -v tklpatch-apply-overlay >/dev/null'
             result = self.ssh(worker['ip'], qualified)
-            if result.returncode and getattr(self, 'channel', 'marketplace') == 'hub':
+            if result.returncode and (getattr(self, 'channel', 'marketplace') == 'hub' or self.regional_hotfix()):
                 # The retained Core worker base does not ship the build tool.
                 # Use the already-qualified public TKLPatch package on fresh workers.
                 bootstrap = """set -eu
@@ -338,7 +339,7 @@ test "$(dpkg-query -W -f='${Version}' tklpatch)" = 0.95
 """
                 result = self.ssh(worker['ip'], 'bash -s', input=bootstrap + qualified + '\n', timeout=240)
                 if result.returncode:
-                    raise RuntimeError('Could not install qualified TKLPatch on Hub worker: ' + result.stderr)
+                    raise RuntimeError('Could not install qualified TKLPatch on regional worker: ' + result.stderr)
             if result.returncode:
                 raise RuntimeError('Worker requires qualified TKLPatch commands')
         result = self.ssh(worker['ip'], 'command -v zerofree >/dev/null || sudo apt-get -y install zerofree')
@@ -925,7 +926,7 @@ mapfile -t kernels < <(dpkg-query -W -f='${Package} ${db:Status-Status}\\n' 'lin
 test "${#kernels[@]}" = 1
 test "${kernels[0]}" = "linux-image-$(uname -r)"
 '''
-            if getattr(self, 'channel', 'marketplace') == 'hub':
+            if getattr(self, 'channel', 'marketplace') == 'hub' or self.regional_hotfix():
                 script += '''
 admin_ssh=$(sshd -T -C user=admin,host=localhost,addr=127.0.0.1)
 grep -qx 'passwordauthentication no' <<< "$admin_ssh"
@@ -1283,6 +1284,8 @@ def prepare(args):
                             ami_description='TurnKey ' + row['app'] + ' ' + manifest['release'] + ' maintenance release',
                             superseded_delivery_ids=frozen.get('superseded_delivery_ids', []),
                             marketplace_regions=row['marketplace_regions'])
+            if regional:
+                rows[-1].update(region=old['region'], source_snapshot=frozen['source_snapshot'])
         save(state / (row['app'] + '-catalog-before.json'), ent)
     save(state / 'plan.json', rows)
     key = state / 'worker-key'

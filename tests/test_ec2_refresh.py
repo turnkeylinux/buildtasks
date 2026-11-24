@@ -158,6 +158,7 @@ class BootReadinessTest(unittest.TestCase):
             known=Path(next(arg.split('=',1)[1] for arg in args if arg.startswith('UserKnownHostsFile=')))
             command=args[-1];self.calls.append(('ssh',known,command))
             if command=='sudo bash -s':
+                self.calls.append(('script',kwargs.get('input', '')))
                 self.assertIn(self.records[1],known.read_text())
                 return SimpleNamespace(returncode=0,stdout='BOOT_VERIFIED brotli=fixture\n',stderr='')
             event=next(events)
@@ -217,6 +218,17 @@ class BootReadinessTest(unittest.TestCase):
         self.assertEqual(known.read_text(),original)
         self.assertEqual(len([c for c in self.calls if c[0]=='lookup']),1)
         self.assertTrue(all(c[1]==known for c in self.calls if c[0]=='ssh'))
+
+    def test_marketplace_1905_boot_checks_effective_ssh_before_using_it(self):
+        self.refresh.channel = 'marketplace'
+        self.refresh.hotfix = {'release': '19.0.5', 'packages': {}}
+        self.item['profile'] = {'identity': 'turnkey-core-19.0.5.20-trixie-amd64',
+                                'installed_hotfix_packages': {}}
+        self.run_boot([('ready', self.records[1])])
+        script, = [call[1] for call in self.calls if call[0] == 'script']
+        self.assertLess(script.index('admin_ssh=$(sshd -T'), script.index('maxauthtries 6'))
+        self.assertLess(script.index('root_ssh=$(sshd -T'), script.index('maxauthtries 6'))
+        self.assertIn("grep -qx 'permitrootlogin no'", script)
 
     def test_already_pinned_success_keeps_one_readiness_network_call(self):
         known=self.base/'known_hosts';known.write_text('i-test '+self.records[1]+'\n')
@@ -899,6 +911,14 @@ class HotfixInputTest(unittest.TestCase):
                 refresh,calls=self.worker_tool_fixture(present)
                 with self.assertRaisesRegex(RuntimeError,'requires qualified TKLPatch'):refresh.prepare_worker({'ip':'fixture'})
                 self.assertFalse(any(command.startswith(('cat >','mkdir -p')) for command in calls))
+
+    def test_marketplace_regional_worker_bootstraps_qualified_tklpatch(self):
+        refresh, calls = self.worker_tool_fixture(('zerofree',))
+        refresh.channel = 'marketplace'
+        refresh.hotfix = {**self.data, 'release': '19.0.5'}
+        refresh.prepare_worker({'ip': 'fixture'})
+        self.assertIn('bash -s', calls)
+        self.assertTrue(any(command.startswith('cat >') for command in calls))
 
     def test_both_worker_tools_allow_normal_asset_staging(self):
         refresh,calls=self.worker_tool_fixture(('tklpatch-apply','tklpatch-apply-overlay','zerofree'))
