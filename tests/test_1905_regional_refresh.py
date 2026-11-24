@@ -89,6 +89,12 @@ class RegionalInputTest(unittest.TestCase):
         data['apps']['core']['source_identity'] = 'turnkey-core-19.0.5.17-trixie-amd64'
         valid = self.load(data)
         module.verify_regional_scope(valid, 'marketplace', 'us-east-1')
+        data['technical_release'] = '19.0.5.21'
+        self.load(data)
+        data['technical_release'] = '19.0.5.22'
+        with self.assertRaisesRegex(ValueError, 'dedicated source region and identity'):
+            self.load(data)
+        data['technical_release'] = '19.0.5.20'
         with self.assertRaisesRegex(ValueError, 'matching'):
             module.verify_regional_scope(valid, 'hub', 'us-east-1')
         data['apps']['core']['source_identity'] = 'turnkey-core-19.0.3.12-trixie-amd64'

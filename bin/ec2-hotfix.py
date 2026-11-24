@@ -197,7 +197,7 @@ def load(path):
             channel = data.get('channel', 'hub')
             require(channel in ('hub', 'marketplace'), 'invalid 19.0.5 channel')
             if channel == 'marketplace':
-                require(data.get('region') == 'us-east-1' and technical == '19.0.5.20',
+                require(data.get('region') == 'us-east-1' and technical in ('19.0.5.20', '19.0.5.21'),
                         'Marketplace images require the dedicated source region and identity')
                 expected = f'turnkey-{app}-19.0.5.17-trixie-amd64'
                 require(row.get('source_identity') == expected, 'Marketplace source identity must match the released US East Hub build')
