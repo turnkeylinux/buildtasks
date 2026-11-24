@@ -14,14 +14,29 @@ import time
 import boto3
 from botocore.config import Config
 
+# EC2 can report an attachment before the guest enumerates its NVMe device.
+DEVICE_WAIT = r'''
+def find_volume_device(volume, timeout=120):
+ serial=volume.replace('-','')
+ deadline=time.monotonic()+timeout
+ while True:
+  rows=subprocess.check_output(['lsblk','-dnpo','NAME,SERIAL'],text=True).splitlines()
+  disks=[r.split()[0] for r in rows if len(r.split())==2 and r.split()[1]==serial]
+  if len(disks)>1:
+   raise RuntimeError('Multiple block devices have the requested volume serial')
+  if disks:
+   return disks[0]
+  if time.monotonic()>=deadline:
+   raise RuntimeError('Timed out waiting for the requested volume serial')
+  time.sleep(1)
+'''
+
 # The worker receives no AWS credentials. stdout is a framed binary stream.
 WORKER = r'''
-import os,stat,struct,subprocess,sys,zlib
-volume=sys.argv[1];serial=volume.replace('-','')
-rows=subprocess.check_output(['lsblk','-dnpo','NAME,SERIAL'],text=True).splitlines()
-disks=[r.split()[0] for r in rows if len(r.split())==2 and r.split()[1]==serial]
-assert len(disks)==1
-path=disks[0];assert stat.S_ISBLK(os.stat(path).st_mode)
+import os,stat,struct,subprocess,sys,time,zlib
+__DEVICE_WAIT__
+volume=sys.argv[1]
+path=find_volume_device(volume);assert stat.S_ISBLK(os.stat(path).st_mode)
 assert int(subprocess.check_output(['blockdev','--getsize64',path]))==int(sys.argv[2])*1024**3
 assert not subprocess.check_output(['lsblk','-nr','-o','MOUNTPOINTS',path],text=True).strip()
 blocksize=512*1024;zero=bytes(blocksize);out=sys.stdout.buffer
@@ -37,17 +52,15 @@ with open(path,'rb',buffering=0) as source:
   index+=1
 out.write(struct.pack('!QI',2**64-1,0));out.flush()
 print('DISK_BLOCKS_READ='+str(index),file=sys.stderr)
-'''
+'''.replace('__DEVICE_WAIT__', DEVICE_WAIT)
 
 # The controller signs one snapshot/block/checksum at a time. Only those
 # short-lived URLs cross SSH; the regional worker sends bytes directly to EBS.
 REGIONAL_WORKER = r'''
-import base64,concurrent.futures,hashlib,json,os,signal,stat,subprocess,sys,urllib.request
-volume=sys.argv[1];serial=volume.replace('-','')
-rows=subprocess.check_output(['lsblk','-dnpo','NAME,SERIAL'],text=True).splitlines()
-disks=[r.split()[0] for r in rows if len(r.split())==2 and r.split()[1]==serial]
-assert len(disks)==1
-path=disks[0];assert stat.S_ISBLK(os.stat(path).st_mode)
+import base64,concurrent.futures,hashlib,json,os,signal,stat,subprocess,sys,time,urllib.request
+__DEVICE_WAIT__
+volume=sys.argv[1]
+path=find_volume_device(volume);assert stat.S_ISBLK(os.stat(path).st_mode)
 assert int(subprocess.check_output(['blockdev','--getsize64',path]))==int(sys.argv[2])*1024**3
 assert not subprocess.check_output(['lsblk','-nr','-o','MOUNTPOINTS',path],text=True).strip()
 size=512*1024;zero=bytes(size);count=0;disk_sha256=hashlib.sha256()
@@ -98,7 +111,7 @@ with open(path,'rb',buffering=0) as source:
  if batch:send(batch)
 assert disk_sha256.hexdigest()==first.hexdigest()
 print(json.dumps({'done':count,'disk_blocks':index,'source_disk_sha256':disk_sha256.hexdigest()}),flush=True)
-'''
+'''.replace('__DEVICE_WAIT__', DEVICE_WAIT)
 
 
 def sign_batch(ebs, snapshot, entries, previous, limit):

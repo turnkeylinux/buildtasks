@@ -16,6 +16,44 @@ spec.loader.exec_module(module)
 
 
 class SparseSnapshotTest(unittest.TestCase):
+    def test_volume_discovery_waits_for_the_exact_nvme_serial(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 1, 2]
+        runner = Mock()
+        runner.check_output.side_effect = [
+            '/dev/nvme0n1 volother\n',
+            '/dev/nvme0n1 volother\n/dev/nvme1n1 vol0123\n',
+        ]
+        namespace = {'time':clock, 'subprocess':runner}
+        exec(module.DEVICE_WAIT, namespace)
+        self.assertEqual(namespace['find_volume_device']('vol-0123', timeout=10), '/dev/nvme1n1')
+        clock.sleep.assert_called_once_with(1)
+        for script in (module.WORKER, module.REGIONAL_WORKER):
+            compile(script, '<worker>', 'exec')
+            self.assertIn('path=find_volume_device(volume)', script)
+
+    def test_volume_discovery_times_out_without_a_matching_serial(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 0, 2]
+        runner = Mock()
+        runner.check_output.return_value = '/dev/nvme0n1 volother\n'
+        namespace = {'time':clock, 'subprocess':runner}
+        exec(module.DEVICE_WAIT, namespace)
+        with self.assertRaisesRegex(RuntimeError, 'Timed out waiting'):
+            namespace['find_volume_device']('vol-0123', timeout=1)
+        clock.sleep.assert_called_once_with(1)
+
+    def test_volume_discovery_rejects_duplicate_serials_immediately(self):
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        runner = Mock()
+        runner.check_output.return_value = '/dev/nvme1n1 vol0123\n/dev/nvme2n1 vol0123\n'
+        namespace = {'time':clock, 'subprocess':runner}
+        exec(module.DEVICE_WAIT, namespace)
+        with self.assertRaisesRegex(RuntimeError, 'Multiple block devices'):
+            namespace['find_volume_device']('vol-0123')
+        clock.sleep.assert_not_called()
+
     def test_regional_signing_binds_snapshot_index_checksum_and_expiry(self):
         ebs = Mock()
         ebs.generate_presigned_url.return_value = 'https://example.test/signed'
