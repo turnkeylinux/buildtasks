@@ -115,7 +115,18 @@ product_build_clean() {
         return
     fi
     deck -D build/root.sandbox 2>/dev/null || true
-    make clean 2>/dev/null || true
+    make clean || return $?
+}
+
+build_failed() {
+    local message=$1
+    local status=${2:-1}
+    rm -f -- build/product.iso || warning "Unable to remove failed ISO output"
+    if [[ -z "$BT_DEBUG" ]]; then
+        product_build_clean || warning "Unable to clean the failed build"
+    fi
+    echo "FATAL [$APP]: $message" >&2
+    exit "$status"
 }
 
 container_status() {
@@ -399,14 +410,17 @@ if [[ -n "$use_existing" ]]; then
 else
     info "Preparation done. Building appliance $appname."
     cd "$BT_PRODUCTS/$appname"
-    product_build_clean
-    make 2>&1 | tee build/log || true
+    if product_build_clean; then :; else
+        build_failed "Unable to clean the previous build" "$?"
+    fi
+    mkdir -p build || build_failed "Unable to prepare the build directory"
+    rm -f -- build/product.iso || build_failed "Unable to remove the previous ISO output"
+    if (set -o pipefail; make 2>&1 | tee build/log); then :; else
+        build_failed "Build failed..." "$?"
+    fi
 
     if [[ ! -e build/product.iso ]]; then
-        if [[ -z "$BT_DEBUG" ]]; then
-            product_build_clean
-        fi
-        fatal "Build failed..."
+        build_failed "Build failed..."
     fi
 fi
 
@@ -520,9 +534,13 @@ fi
 
 if [[ -z "$BT_DEBUG" ]]; then
     # cleanup & reset ready for next build
-    product_build_clean
+    cleanup_status=0
+    product_build_clean || cleanup_status=$?
     if [[ -z "$no_screens" ]]; then
         container_rm "selenium" "$sel_cont_id"
         image_rm "$appname" "$image_name"
+    fi
+    if [[ $cleanup_status -ne 0 ]]; then
+        fatal "Unable to clean the completed build"
     fi
 fi

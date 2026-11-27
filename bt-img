@@ -13,6 +13,18 @@ fatal() { echo "FATAL [$(basename $0)]: $@" 1>&2; exit 1; }
 warning() { echo "WARNING [$(basename $0)]: $@"; }
 info() { echo "INFO [$(basename $0)]: $@"; }
 
+build_failed() {
+    local message=$1
+    local status=${2:-1}
+    rm -f -- build/product.img.xz || warning "Unable to remove failed IMG output"
+    if [ -z "$BT_DEBUG" ]; then
+        deck -D build/root.sandbox >/dev/null 2>&1 || true
+        make clean >/dev/null 2>&1 || true
+    fi
+    echo "FATAL [$(basename "$0")]: $message" >&2
+    exit "$status"
+}
+
 usage() {
 cat<<EOF
 Syntax: $(basename $0) [ --publish ] appname
@@ -168,15 +180,16 @@ fi
 info "Preperation done. Building appliance $appname."
 cd $BT_PRODUCTS/$appname
 deck -D build/root.sandbox || true
-make clean || true
-make || true
+if make clean; then :; else
+    build_failed "Unable to clean the previous build" "$?"
+fi
+rm -f -- build/product.img.xz || build_failed "Unable to remove the previous IMG output"
+if make; then :; else
+    build_failed "Build failed..." "$?"
+fi
 
 if [ ! -e build/product.img.xz ]; then
-    if [ -z "$BT_DEBUG" ]; then
-        deck -D build/root.sandbox >/dev/null 2>&1 || true
-        make clean >/dev/null 2>&1 || true
-    fi
-    fatal "Build failed..."
+    build_failed "Build failed..."
 fi
 
 mkdir -p $BT_IMGS
