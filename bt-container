@@ -15,7 +15,7 @@ info() { echo "INFO [$(basename $0)]: $@"; }
 
 usage() {
 cat<<EOF
-Syntax: $(basename $0) [--publish] appname-version
+Syntax: $(basename $0) [--publish | --rootfs PATH] appname-version
 Converts appliance appname-version to container template
 
 Arguments::
@@ -25,6 +25,10 @@ Arguments::
 Options::
 
     --publish           - if set, image and meta files will be published
+    --rootfs PATH       - build a local test template from a prepared, merged
+                          TKLDev root filesystem without creating an ISO.
+                          Outputs are kept in a new private build directory.
+                          This path is for testing and cannot be published.
 
 Environment::
 
@@ -33,16 +37,23 @@ EOF
 exit 1
 }
 
-while [ "$1" != "" ]; do
+while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h )  usage;;
         --publish)   publish="yes";;
+        --rootfs)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || fatal "--rootfs requires a path"
+            [ -z "$input_rootfs" ] || fatal "--rootfs may be supplied only once"
+            input_rootfs=$2
+            shift;;
+        -*) fatal "Unknown option: $1";;
         *)           if [ -n "$appver" ]; then usage; else appver=$1; fi ;;
     esac
     shift
 done
 
 [ -n "$appver" ] || usage
+[ -z "$input_rootfs" ] || [ "$publish" != "yes" ] || fatal "--rootfs cannot be published"
 [ -n "$BT_DEBUG" ] && set -x
 
 export BT=$(dirname $(readlink -f $0))
@@ -85,38 +96,87 @@ case "$codename" in
 esac
 
 O=$BT_BUILDS/container
-mkdir -p $O
+mkdir -p "$O"
 
 isofile=turnkey-${appname}-${BT_VERSION}.iso
 name=turnkey-${appname}-${BT_VERSION}
-rootfs=$name.rootfs
-cdroot=$name.cdroot
+if [ -n "$input_rootfs" ]; then
+    input_rootfs=$(realpath -e -- "$input_rootfs") || fatal "Cannot resolve input root filesystem"
+    [ -d "$input_rootfs" ] || fatal "Input root filesystem is not a directory"
+    [ "$input_rootfs" != / ] || fatal "The host root is not an input root filesystem"
+    [ -f "$input_rootfs/etc/turnkey_version" ] || fatal "Input root filesystem has no TurnKey version"
+    input_version=$(cat "$input_rootfs/etc/turnkey_version")
+    case "$input_version" in
+        "turnkey-${appname}-${appversion}-${codename}-${arch}"|"turnkey-${appname}-${appversion}."*"-${codename}-${arch}") ;;
+        *) fatal "Input version '$input_version' does not match $appver";;
+    esac
+    # Refuse a workspace below the input tree, which would copy itself.
+    output_parent=$(realpath -e -- "$O")
+    case "$output_parent/" in "$input_rootfs/"*) fatal "Build output must be outside the input root filesystem";; esac
+    O=$(mktemp -d "$output_parent/direct-${name}.XXXXXXXX")
+    rootfs=$O/$name.rootfs
+    direct_cleanup() {
+        local status=$?
+        trap - EXIT
+        if [ -z "$BT_DEBUG" ]; then
+            if python3 "$BT/bin/rootfs-mounts" unmount "$rootfs" &&
+               python3 "$BT/bin/rootfs-mounts" check "$rootfs"; then
+                rm -rf "$rootfs" || status=1
+            else
+                warning "Workspace mounts could not be removed: $rootfs"
+                status=1
+            fi
+        fi
+        [ "$status" -eq 0 ] || warning "Direct build failed; workspace retained at $O"
+        exit "$status"
+    }
+    trap direct_cleanup EXIT
+    mkdir -m 0755 "$rootfs"
+    info "Copying the prepared root filesystem to a private test workspace"
+    python3 "$BT/bin/rootfs-mounts" exclude "$input_rootfs" > "$O/mount-excludes"
+    rsync -aHAXx --numeric-ids --from0 --exclude-from="$O/mount-excludes" "$input_rootfs/" "$rootfs/"
+    rm "$O/mount-excludes"
+    cd "$O"
+else
+    rootfs=$name.rootfs
+    cdroot=$name.cdroot
+    "$BT/bin/iso-download" "$BT_ISOS" "$BT_VERSION" "$appname"
+    "$BT/bin/iso-verify" "$BT_ISOS" "$BT_VERSION" "$appname"
+    cd "$O"
+    tklpatch-extract-iso "$BT_ISOS/$isofile"
+fi
+[[ "$appversion" == *"rc"* ]] && "$BT/bin/upgrade-pkgs" "$rootfs"
 
-$BT/bin/iso-download $BT_ISOS $BT_VERSION $appname
-$BT/bin/iso-verify $BT_ISOS $BT_VERSION $appname
+"$BT/bin/purge-pkgs" "$rootfs"
+tklpatch-apply "$rootfs" "$BT/patches/headless"
+tklpatch-apply "$rootfs" "$BT/patches/container"
+"$BT/bin/rootfs-cleanup" "$rootfs"
 
-cd $O
-tklpatch-extract-iso $BT_ISOS/$isofile
-[[ "$appversion" == *"rc"* ]] && $BT/bin/upgrade-pkgs $rootfs
-
-$BT/bin/purge-pkgs $rootfs
-tklpatch-apply $rootfs $BT/patches/headless
-tklpatch-apply $rootfs $BT/patches/container
-$BT/bin/rootfs-cleanup $rootfs
-
-$BT/bin/aptconf-tag $rootfs proxmox
-$BT/bin/build-tag $rootfs proxmox
+"$BT/bin/aptconf-tag" "$rootfs" proxmox
+"$BT/bin/build-tag" "$rootfs" proxmox
 
 # bundle proxmox tarball using stupid naming convention
 stupidname="${debianversion}-turnkey-${appname}_${appversion}-1_${arch}"
+if [ -n "$input_rootfs" ]; then
+    python3 "$BT/bin/rootfs-mounts" unmount "$rootfs" || fatal "Unable to unmount workspace mounts"
+    python3 "$BT/bin/rootfs-mounts" check "$rootfs" || fatal "Unmount the listed workspace mounts before retrying"
+fi
 # remove postfix sockets to stop tar whinging
-find $rootfs/var/spool/postfix/ -type s -delete
+find "$rootfs/var/spool/postfix/" -type s -delete
 info "creating Proxmox container build ($stupidname.tar.gz)"
-tar -C $rootfs -zcf $stupidname.tar.gz .
+tar -C "$rootfs" -zcf "$stupidname.tar.gz" .
 
-$BT/bin/generate-signature $O/$stupidname.tar.gz
-
-$BT/bin/generate-buildenv container $BT_ISOS/$isofile.hash > $O/$stupidname.tar.gz.buildenv
+if [ -n "$input_rootfs" ]; then
+    # A local QA artifact has checksums, not a release signature or ISO lineage.
+    sha256sum "$stupidname.tar.gz" > "$stupidname.tar.gz.sha256"
+    sha512sum "$stupidname.tar.gz" > "$stupidname.tar.gz.sha512"
+    printf 'input: direct root filesystem\ninput path: %s\ninput TurnKey version: %s\nsource revision: not verified by bt-container\n' \
+        "$input_rootfs" "$input_version" > "$O/$stupidname.tar.gz.buildenv"
+    info "Local test artifact: $O/$stupidname.tar.gz"
+else
+    "$BT/bin/generate-signature" "$O/$stupidname.tar.gz"
+    "$BT/bin/generate-buildenv" container "$BT_ISOS/$isofile.hash" > "$O/$stupidname.tar.gz.buildenv"
+fi
 
 # publish if specified
 if [ "$publish" == "yes" ]; then
@@ -127,8 +187,8 @@ if [ "$publish" == "yes" ]; then
     $BT/bin/publish-files $O/$stupidname.{tar.gz.hash,tar.gz.buildenv}
 fi
 
-if [ -z "$BT_DEBUG" ] && ! (mount | grep -q $(basename $rootfs)); then
-    rm -rf $rootfs
-    rm -rf $cdroot
+if [ -z "$input_rootfs" ] && [ -z "$BT_DEBUG" ] && ! (mount | grep -q "$(basename "$rootfs")"); then
+    rm -rf "$rootfs"
+    [ -z "$cdroot" ] || rm -rf "$cdroot"
     [ "$publish" != "yes" ] || $BT/bin/clean container $appver
 fi

@@ -1,0 +1,36 @@
+#!/usr/bin/python3
+"""List nested mounts, or produce rsync exclusions for a root filesystem."""
+import os
+import re
+import subprocess
+import sys
+
+mode, root = sys.argv[1:]
+root = os.path.realpath(root)
+mounts = set()
+with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as source:
+    for line in source:
+        target = line.split(' ', 6)[4]
+        target = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), target)
+        if target.startswith(root.rstrip('/') + '/'):
+            mounts.add(target)
+
+if mode == 'check':
+    if mounts:
+        print('Mounts remain beneath ' + root + ':', file=sys.stderr)
+        for target in sorted(mounts):
+            print('  ' + target, file=sys.stderr)
+        sys.exit(1)
+elif mode == 'unmount':
+    for target in sorted(mounts, key=len, reverse=True):
+        subprocess.run(['umount', '--', target], check=True)
+elif mode == 'exclude':
+    for target in sorted(mounts):
+        relative = target[len(root.rstrip('/')):]
+        # rsync treats these characters as pattern syntax.
+        pattern = re.sub(r'([\\*?\[])', r'\\\1', relative)
+        if os.path.isdir(target):
+            pattern += '/*'
+        sys.stdout.buffer.write(os.fsencode(pattern) + b'\0')
+else:
+    sys.exit('unknown mode')
