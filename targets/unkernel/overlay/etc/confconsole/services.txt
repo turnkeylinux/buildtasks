@@ -1,1 +1,0 @@
-Webmin:     Open from the browser demo launcher
