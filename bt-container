@@ -164,7 +164,7 @@ fi
 # remove postfix sockets to stop tar whinging
 find "$rootfs/var/spool/postfix/" -type s -delete
 info "creating Proxmox container build ($stupidname.tar.gz)"
-tar -C "$rootfs" -zcf "$stupidname.tar.gz" .
+tar --xattrs -C "$rootfs" -zcf "$stupidname.tar.gz" .
 
 if [ -n "$input_rootfs" ]; then
     # A local QA artifact has checksums, not a release signature or ISO lineage.

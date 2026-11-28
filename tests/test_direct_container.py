@@ -36,6 +36,7 @@ class DirectContainerTest(unittest.TestCase):
         (self.root / 'var/spool/postfix').mkdir(parents=True)
         (self.root / 'etc/turnkey_version').write_text('turnkey-core-19.0.5-trixie-amd64\n')
         (self.root / 'etc/data').write_text('original\n')
+        os.setxattr(self.root / 'etc/data', b'user.turnkey-qa', b'preserved')
         self.env = dict(os.environ, PATH=str(self.stubdir) + ':' + os.environ['PATH'])
 
     @staticmethod
@@ -54,6 +55,8 @@ class DirectContainerTest(unittest.TestCase):
         self.assertEqual(len(outputs), 1)
         with tarfile.open(outputs[0], 'r:gz') as archive:
             self.assertEqual(archive.extractfile('./etc/data').read(), b'original\n')
+            self.assertEqual(archive.getmember('./etc/data').pax_headers.get(
+                'SCHILY.xattr.user.turnkey-qa'), 'preserved')
             self.assertEqual(archive.extractfile('./patch-order').read(), b'headless\ncontainer\n')
         self.assertFalse((self.root / 'patch-order').exists())
         for suffix in ('.sha256', '.sha512', '.buildenv'):
@@ -66,6 +69,24 @@ class DirectContainerTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(list((self.base / 'builds/container').glob('direct-*/*.rootfs')))
         self.assertTrue((self.root / 'etc/data').is_file())
+
+    @unittest.skipUnless(os.environ.get('QA_CAPABILITY_TESTS') == '1',
+                         'requires file capability support and setcap')
+    def test_file_capability_survives_archive_and_pve_style_extraction(self):
+        source = self.root / 'etc/capable'
+        shutil.copy2('/bin/true', source)
+        subprocess.run(['setcap', 'cap_net_raw=ep', str(source)], check=True)
+        original = os.getxattr(source, 'security.capability')
+        result = self.run_bt('--rootfs', self.root, 'core-19.0.5-trixie-amd64')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = next((self.base / 'builds/container').glob('direct-*/*.tar.gz'))
+        restored = self.base / 'restored'
+        restored.mkdir()
+        subprocess.run(['tar', '--xattrs', '--xattrs-include=user.*',
+                        '--xattrs-include=security.capability', '-xzf', str(archive),
+                        '-C', str(restored)], check=True)
+        self.assertEqual(os.getxattr(restored / 'etc/capable', 'security.capability'),
+                         original)
 
     @unittest.skipUnless(os.environ.get('QA_MOUNT_TESTS') == '1', 'requires a disposable mount-capable worker')
     def test_bind_mounts_are_excluded_and_workspace_mounts_are_detached(self):
@@ -131,13 +152,17 @@ class DirectContainerTest(unittest.TestCase):
         for name in ('iso-download', 'iso-verify', 'generate-signature', 'generate-buildenv'):
             self.stub(self.bt / 'bin' / name, 'exit 0')
         self.stub(self.stubdir / 'tklpatch-extract-iso',
-                  'mkdir -p turnkey-core-19.0.5-trixie-amd64.rootfs/var/spool/postfix')
+                  'mkdir -p turnkey-core-19.0.5-trixie-amd64.rootfs/var/spool/postfix\n'
+                  'cp -a "' + str(self.root / 'etc/data') + '" '
+                  'turnkey-core-19.0.5-trixie-amd64.rootfs/data')
         result = self.run_bt('core-19.0.5-trixie-amd64')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         output = self.base / 'builds/container/debian-13-turnkey-core_19.0.5-1_amd64.tar.gz'
         self.assertTrue(output.is_file())
         with tarfile.open(output, 'r:gz') as archive:
             self.assertEqual(archive.extractfile('./patch-order').read(), b'headless\ncontainer\n')
+            self.assertEqual(archive.getmember('./data').pax_headers.get(
+                'SCHILY.xattr.user.turnkey-qa'), 'preserved')
 
 
 if __name__ == '__main__':
