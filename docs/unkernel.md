@@ -27,6 +27,7 @@ The browser launcher creates a guest-only credential and starts Webmin with
 UNKernel's guest connection to access port 12321 with networking disabled.
 
 The target supports Core on Debian 13 ARM64. The package plan includes
-Confconsole and Inithooks. UNKernel handles guest init, and the browser
+Confconsole, its `route` dependency from net-tools, and Inithooks.
+Use Common's local main for factory Webmin branding. UNKernel handles guest init, and the browser
 launcher handles demo setup. The first browser build omits TKLBAM while the
 Python 3 migration is underway.

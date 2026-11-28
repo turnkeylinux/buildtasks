@@ -1,6 +1,7 @@
 // Package plan for the browser guest. UNKernel supplies the kernel and init.
 systemd
 confconsole
+net-tools
 inithooks
 turnkey-sysinfo
 turnkey-version
