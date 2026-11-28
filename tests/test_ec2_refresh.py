@@ -478,7 +478,7 @@ class HotfixInputTest(unittest.TestCase):
                      'sources': {name: self.commit for name in ['buildtasks_main', 'common_main', 'release_main', 'controller_main']},
                      'packages': {name: {**{key: shared_patch.PINS[name][key] for key in ('version', 'sha256')}, 'source_main': self.commit} for name in module.hotfix.PACKAGES},
                      'minimum_packages': {'hubdns': '1.5.0', 'hubclient': '0.3.0', 'webmin': '2.660.turnkey0', 'sudo': '1.9.16p2-3+deb13u2'},
-                     'profile_generator': asset('generator'), 'aptconf_tag': asset('apt-tag'),
+                     'profile_generator': asset('generator', b'#!/usr/bin/python3\n'), 'aptconf_tag': asset('apt-tag'),
                      'apps': {'lamp': {'source_ami': 'ami-123', 'source_snapshot': 'snap-123', 'source_main': self.commit,
                                       'identity_package': asset('identity.deb'), 'superseded_delivery_ids': ['old'],
                                       'profile_conf': {'core': asset('conf/core'), 'lamp': asset('conf/lamp'),
@@ -914,7 +914,7 @@ class HotfixInputTest(unittest.TestCase):
         root = self.factory(); output = self.base / 'output'; calls = []
         def command(args):
             args = list(map(str, args)); calls.append(args)
-            if '/usr/lib/tklbam-pypy2/bin/pypy' in args:
+            if '/usr/bin/python3' in args:
                 work = next((root / 'run').glob('ec2-profile-*')) / 'work'
                 self.assertEqual((work/'profile-conf/hooks/lamp/50-export').stat().st_mode & 0o777, 0o755)
                 (output / 'turnkey-lamp-19.0.3.12-trixie-amd64.tar.gz').write_bytes(b'generated profile')
@@ -926,11 +926,37 @@ class HotfixInputTest(unittest.TestCase):
         self.assertTrue(receipt['pristine'])
         self.assertEqual(receipt['manifest_sha256'], module.hotfix.sha(self.manifest))
         self.assertEqual(receipt['source_ami'], 'ami-123')
-        index = next(i for i,a in enumerate(calls) if '/usr/lib/tklbam-pypy2/bin/pypy' in a)
+        index = next(i for i,a in enumerate(calls) if '/usr/bin/python3' in a)
         self.assertTrue(any(a[:3] == ['mount','-o','remount,bind,ro'] for a in calls[:index]))
         self.assertEqual(len([a for a in calls if a[0] == 'umount']), 2)
         with self.assertRaisesRegex(ValueError, 'already exists'):
             module.hotfix.profile(root, self.manifest, 'lamp', output)
+
+    def test_profile_selects_staged_interpreter_and_rejects_unknown(self):
+        root = self.factory()
+        for shebang, expected in [(b'#!/usr/bin/python3\n', '/usr/bin/python3'),
+                                  (b'#!/usr/lib/tklbam-pypy2/bin/pypy\n', '/usr/lib/tklbam-pypy2/bin/pypy'),
+                                  (b'#!/bin/sh\n', None)]:
+            with self.subTest(shebang=shebang):
+                generator = self.base / 'generator'; generator.write_bytes(shebang)
+                self.data['profile_generator']['sha256'] = module.hotfix.sha(generator); self.write()
+                output = self.base / ('selected-' + str(len(shebang))); calls = []
+                def command(args):
+                    args = list(map(str, args)); calls.append(args)
+                    if expected and expected in args:
+                        (output / 'turnkey-lamp-19.0.3.12-trixie-amd64.tar.gz').write_bytes(b'profile')
+                    if 'dpkg-query' in args: return 'tklbam\t1.5.5\tinstall ok installed'
+                    return ''
+                with patch.object(module.hotfix, 'run', side_effect=command):
+                    if expected:
+                        module.hotfix.profile(root, self.manifest, 'lamp', output)
+                        call = next(a for a in calls if expected in a)
+                        self.assertEqual(any(x.startswith('PYTHONPATH=') for x in call), 'pypy' in expected)
+                        self.assertEqual(any(x.startswith('LD_LIBRARY_PATH=') for x in call), 'pypy' in expected)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'unsupported staged profile generator'):
+                            module.hotfix.profile(root, self.manifest, 'lamp', output)
+                        self.assertFalse(calls)
 
     def test_profile_publication_gate_cannot_boot_before_readback(self):
         refresh = module.Refresh.__new__(module.Refresh)

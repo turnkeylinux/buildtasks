@@ -368,6 +368,16 @@ def profile(root, manifest, app, output):
             shutil.copyfile(asset_path(manifest.parent, item), target)
             target.chmod(item.get('mode', 0o644))
         shutil.copyfile(asset_path(manifest.parent, data['profile_generator']), work / 'generate-profile')
+        with (work / 'generate-profile').open('rb') as generator:
+            shebang = generator.readline().rstrip(b'\n')
+        if shebang == b'#!/usr/lib/tklbam-pypy2/bin/pypy':
+            runtime = ['LD_LIBRARY_PATH=/usr/lib/tklbam-pypy2/bin',
+                       'PYTHONPATH=/usr/lib/tklbam:/usr/lib/tklbam/deps/lib',
+                       '/usr/lib/tklbam-pypy2/bin/pypy']
+        elif shebang == b'#!/usr/bin/python3':
+            runtime = ['/usr/bin/python3']
+        else:
+            raise ValueError('unsupported staged profile generator interpreter')
         mounted = []
         try:
             run(['mount', '--bind', root, pristine]); mounted.append(pristine)
@@ -376,8 +386,7 @@ def profile(root, manifest, app, output):
             relative = '/' + str(temporary.relative_to(root))
             run(['chroot', root, '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/bin:/bin',
                  'PYTHONDONTWRITEBYTECODE=1', 'TKLBAM_LIB_PATH=/usr/lib/tklbam',
-                 'PYTHONPATH=/usr/lib/tklbam:/usr/lib/tklbam/deps/lib', '/usr/lib/tklbam-pypy2/bin/pypy',
-                 relative + '/work/generate-profile', '--profiles-conf=' + relative + '/work/profile-conf',
+                 *runtime, relative + '/work/generate-profile', '--profiles-conf=' + relative + '/work/profile-conf',
                  relative + '/pristine', relative + '/output'])
         finally:
             for path in reversed(mounted):

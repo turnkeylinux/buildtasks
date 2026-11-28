@@ -1,4 +1,4 @@
-#!/usr/lib/tklbam-pypy2/bin/pypy
+#!/usr/bin/python3
 # 
 # Copyright (c) 2010-2011 Liraz Siri <liraz@turnkeylinux.org>
 # Copyright (c) 2011-2026 TurnKey GNU/Linux <admin@turnkeylinux.org>
@@ -34,8 +34,9 @@ import re
 
 import shutil
 import subprocess
+import tempfile
 
-from StringIO import StringIO
+from io import StringIO
 
 TKLBAM_LIB_PATH = os.environ.get('TKLBAM_LIB_PATH',
                                  '/usr/lib/tklbam')
@@ -45,9 +46,8 @@ try:  # custom TKL imports
     from pylib.temp import TempDir, TempFile
     import dirindex
     from backup import ProfilePaths
-except ImportError, e:
-    print >> sys.stderr, \
-            "Can't find TKLBAM modules in TKLBAM_LIB_PATH=%s\n" % TKLBAM_LIB_PATH
+except ImportError as e:
+    print("Can't find TKLBAM modules in TKLBAM_LIB_PATH=%s\n" % TKLBAM_LIB_PATH, file=sys.stderr)
     raise
 
 class Error(Exception):
@@ -55,36 +55,42 @@ class Error(Exception):
 
 def usage(e=None):
     if e:
-        print >> sys.stderr, "error: " + str(e)
+        print("error: " + str(e), file=sys.stderr)
 
-    print >> sys.stderr, "Syntax: %s path/to/rootfs|appliance.iso output/dir" % sys.argv[0]
-    print >> sys.stderr, __doc__.strip()
+    print("Syntax: %s path/to/rootfs|appliance.iso output/dir" % sys.argv[0], file=sys.stderr)
+    print(__doc__.strip(), file=sys.stderr)
     sys.exit(1)
 
 def fatal(e):
-    print >> sys.stderr, "error: " + str(e)
+    print("error: " + str(e), file=sys.stderr)
     sys.exit(1)
 
 class MountISO:
     def __init__(self, iso):
-        self.cdroot = None
-        self.rootfs = None
+        self.cdroot = TempDir()
+        self.rootfs = TempDir()
+        self.cdroot_mounted = False
+        self.rootfs_mounted = False
+        try:
+            subprocess.check_call(["mount", "-o", "loop", iso, self.cdroot])
+            self.cdroot_mounted = True
+            subprocess.check_call(["mount", "-o", "loop", join(self.cdroot, "live/10root.squashfs"), self.rootfs])
+            self.rootfs_mounted = True
+        except BaseException:
+            self.close()
+            raise
 
-        cdroot = TempDir()
-        rootfs = TempDir()
-
-        subprocess.check_call(["mount", "-o", "loop", iso, cdroot])
-        self.cdroot = cdroot
-
-        subprocess.check_call(["mount", "-o", "loop", join(cdroot, "live/10root.squashfs"), rootfs])
-        self.rootfs = rootfs
-
-    def __del__(self):
-        if self.rootfs:
-            subprocess.check_call(["umount", self.rootfs])
-
-        if self.cdroot:
-            subprocess.check_call(["umount", self.cdroot])
+    def close(self):
+        try:
+            if self.rootfs_mounted:
+                subprocess.check_call(["umount", self.rootfs])
+                self.rootfs_mounted = False
+        finally:
+            if self.cdroot_mounted:
+                subprocess.check_call(["umount", self.cdroot])
+                self.cdroot_mounted = False
+        self.rootfs.remove()
+        self.cdroot.remove()
 
 class Profile:
 
@@ -110,35 +116,43 @@ class Profile:
             return join(path_profiles_conf, codename)
 
         sio = StringIO()
-        with open(path_conf("core")) as fob:
+        with open(path_conf("core"), encoding="utf-8", errors="surrogateescape", newline="\n") as fob:
             sio.write(fob.read())
 
         if codename != "core":
             if not exists(path_conf(codename)):
                 raise Error("no profile conf file for '%s'" % codename)
 
-            print >> sio
-            print >> sio, "# %s" % codename
+            print(file=sio)
+            print("# %s" % codename, file=sio)
 
-            with open(path_conf(codename)) as fob:
+            with open(path_conf(codename), encoding="utf-8", errors="surrogateescape", newline="\n") as fob:
                 sio.write(fob.read())
 
         return sio.getvalue()
 
     @staticmethod
     def _get_dirindex(path_dirindex_conf, path_rootfs):
-        with open(path_dirindex_conf) as fob:
-            paths = dirindex.read_paths(fob)
+        with open(path_dirindex_conf, encoding="utf-8", errors="surrogateescape", newline="\n") as fob:
+            paths = []
+            for line in fob:
+                path = re.sub(r'#.*', '', line).strip(' \t\n\r\v\f')
+                if not path:
+                    continue
+                if not re.match(r'^-?/', path):
+                    raise dirindex.Error(repr(path) + " is not an absolute path")
+                paths.append(path)
         paths = [ re.sub(r'^(-?)', '\\1' + path_rootfs, path)
                   for path in paths ]
 
         tmp = TempFile()
-        dirindex.create(tmp.path, paths)
-
-        with open(tmp.path) as fob:
-            filtered = [ re.sub(r'^' + path_rootfs, '', line)
-                         for line in fob.readlines() ]
-        return "".join(filtered)
+        try:
+            dirindex.create(tmp.path, paths)
+            with open(tmp.path, encoding="utf-8", errors="surrogateescape", newline="\n") as fob:
+                return "".join(re.sub(r'^' + re.escape(path_rootfs), '', line)
+                               for line in fob)
+        finally:
+            tmp.remove()
 
     @staticmethod
     def _get_packages(path_rootfs):
@@ -189,11 +203,11 @@ class Profile:
             shutil.copytree(path_hooks, join(paths.path, "hooks.d"))
 
         dc = self._get_dirindex_conf(path_profiles_conf, codename)
-        with open(paths.dirindex_conf, "w") as fob:
+        with open(paths.dirindex_conf, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fob:
             fob.write(dc)
 
         di = self._get_dirindex(paths.dirindex_conf, rootfs)
-        with open(paths.dirindex, "w") as fob:
+        with open(paths.dirindex, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fob:
             fob.write(di)
 
         packages = self._get_packages(rootfs)
@@ -207,14 +221,24 @@ class Profile:
 
     def write(self, output_dir):
         path_archive = join(output_dir, "%s.tar.gz" % self.version)
-        subprocess.check_call(["tar", "-C", self.paths.path, "-zcf", path_archive, "."])
+        fd, temporary = tempfile.mkstemp(prefix=".profile-", dir=output_dir)
+        os.close(fd)
+        mask = os.umask(0)
+        os.umask(mask)
+        try:
+            os.chmod(temporary, 0o666 & ~mask)
+            subprocess.check_call(["tar", "-C", self.paths.path, "-zcf", temporary, "."])
+            os.replace(temporary, path_archive)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
 
 def main():
 
     try:
         opts, args = getopt.gnu_getopt(sys.argv[1:], 'h', 
                                        ['profiles-conf=', 'help'])
-    except getopt.GetoptError, e:
+    except getopt.GetoptError as e:
         usage(e)
 
     profiles_conf = os.environ.get("PROFILES_CONF")
@@ -242,12 +266,16 @@ def main():
 
     path = realpath(path)
 
-    if not isdir(path):
-        mount = MountISO(path)
-        path = mount.rootfs
-
-    profile = Profile(path, profiles_conf)
-    profile.write(output_dir)
+    mount = None
+    try:
+        if not isdir(path):
+            mount = MountISO(path)
+            path = mount.rootfs
+        profile = Profile(path, profiles_conf)
+        profile.write(output_dir)
+    finally:
+        if mount is not None:
+            mount.close()
 
 if __name__=="__main__":
     main()
