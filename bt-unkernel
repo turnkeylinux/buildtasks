@@ -87,10 +87,10 @@ rm -f -- "$bootstrap/etc/apt/sources.list.d/debian.sources"
 
 fab_options=(
     "O=$build" "BOOTSTRAP=$bootstrap" "RELEASE=debian/trixie"
-    "FAB_PATH=$FAB_PATH" "FAB_ARCH=arm64" "BUILDROOT=1" "CHROOT_ONLY=1"
+    "FAB_PATH=$FAB_PATH" "FAB_ARCH=arm64" "BUILDROOT=1" "CHROOT_ONLY=1" "HOSTNAME=core"
     "PLAN=$target/core.plan"
     "COMMON_OVERLAYS=turnkey.d/interfaces turnkey.d/webmin"
-    "COMMON_CONF=turnkey.d/webmin-theme turnkey.d/webmin-conf-logging turnkey.d/webmin-cats turnkey.d/webmin-cache"
+    "COMMON_CONF=turnkey.d/hostname turnkey.d/webmin-theme turnkey.d/webmin-conf-logging turnkey.d/webmin-cats turnkey.d/webmin-cache"
 )
 make -C "$products/core" "${fab_options[@]}" "$build/stamps/root.patched" 2>&1 | tee -a "$workspace/build.log"
 
