@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -eu
+
+# UNKernel's SDK reaches guest loopback over vsock. Browser-facing TLS is
+# handled by the demo host.
+conf=/etc/webmin/miniserv.conf
+sed -i '/^\(bind\|ssl\|ssl_enforce\|ssl_hsts\|ssl_redirect\|session\)=/d' "$conf"
+printf '%s\n' 'bind=127.0.0.1' 'ssl=0' 'session=1' >> "$conf"
+rm -f /etc/webmin/miniserv.pem /var/lib/dbus/machine-id
+: > /etc/machine-id
+
+# The pinned base provides kw-init and its runtime helpers.
+test -x /usr/local/sbin/kw-init
+printf '%s\n' turnkeycore > /usr/lib/kw-distro
+cat /etc/turnkey_version > /usr/lib/kw-image

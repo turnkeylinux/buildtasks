@@ -1,0 +1,15 @@
+// Package plan for the browser guest. UNKernel supplies the kernel and init.
+systemd
+confconsole
+inithooks
+turnkey-sysinfo
+turnkey-version
+webmin
+webmin-authentic-theme
+webmin-turnkey
+webmin-filemin
+webmin-logviewer
+webmin-passwd
+webmin-software
+webmin-useradmin
+webmin-xterm

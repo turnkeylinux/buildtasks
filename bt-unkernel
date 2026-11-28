@@ -1,0 +1,113 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: bt-unkernel core
+
+Build an ARM64 TurnKey Core guest image for UNKernel on TKLDev.
+The image, package spec and build log are saved under BT_BUILDS/unkernel.
+USAGE
+}
+
+fatal() { printf 'FATAL [bt-unkernel]: %s\n' "$*" >&2; exit 1; }
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    core) [[ $# == 1 ]] || fatal "Expected only the product name: core" ;;
+    *) usage >&2; exit 1 ;;
+esac
+
+[[ $EUID == 0 ]] || fatal "Run this target as root on ARM64 TKLDev"
+[[ $(dpkg --print-architecture) == arm64 ]] || fatal "This target requires an ARM64 build host"
+: "${FAB_PATH:?Set FAB_PATH to the TKLDev Fab directory}"
+
+for command in make deck fab-apply-overlay fab-chroot curl fsck.erofs mkfs.erofs; do
+    command -v "$command" >/dev/null || fatal "Missing required command: $command"
+done
+
+buildtasks=$(dirname "$(readlink -f "$0")")
+target=$buildtasks/targets/unkernel
+products=${BT_PRODUCTS:-$FAB_PATH/products}
+builds=${BT_BUILDS:-/mnt/builds}
+[[ -f $products/core/Makefile ]] || fatal "Core source is missing from $products/core"
+
+kernel_release=v0.2.0-261127-3b71fa5
+base_sha256=18e863fd85a63b26f1b017ad76f560f169e8dde74619f0378f72bfaae22db30d
+destination=$builds/unkernel
+mkdir -p "$destination"
+destination=$(realpath "$destination")
+workspace=$(mktemp -d "$destination/core.XXXXXXXX")
+base=$destination/debian-$kernel_release.erofs
+bootstrap=$workspace/bootstrap
+build=$workspace/fab
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -d $build ]]; then
+        if ! make -C "$products/core" "${fab_options[@]}" clean >> "$workspace/build.log" 2>&1; then
+            printf 'Fab cleanup failed. Workspace retained at %s\n' "$workspace" >&2
+            exit 1
+        fi
+    fi
+    if ! python3 "$buildtasks/bin/rootfs-mounts" check "$workspace"; then
+        printf 'Workspace retained at %s\n' "$workspace" >&2
+        exit 1
+    fi
+    rm -rf -- "$bootstrap" "$build"
+    if (( status != 0 )); then
+        printf 'Build failed. See %s\n' "$workspace" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+verify_base() {
+    printf '%s  %s\n' "$base_sha256" "$1" | sha256sum -c --status
+}
+if [[ -f $base ]]; then
+    verify_base "$base" || fatal "Checksum mismatch for $base"
+else
+    curl --fail --location --silent --show-error --retry 3 \
+        "https://github.com/pithings/unkernel/releases/download/$kernel_release/debian.erofs" \
+        --output "$workspace/debian.erofs"
+    verify_base "$workspace/debian.erofs" || fatal "Checksum mismatch for the UNKernel Debian image"
+    mv "$workspace/debian.erofs" "$base"
+fi
+fsck.erofs --extract="$bootstrap" "$base"
+mkdir -p "$bootstrap"/{dev/pts,dev/shm,proc,sys,run}
+cp -L /etc/resolv.conf "$bootstrap/etc/resolv.conf"
+# The upstream guest has gpgv. Fab's shared APT setup imports keys with gpg.
+fab-chroot "$bootstrap" 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gpg gpg-agent' \
+    2>&1 | tee "$workspace/build.log"
+# Fab configures the Debian sources with its own keyring path.
+rm -f -- "$bootstrap/etc/apt/sources.list.d/debian.sources"
+
+fab_options=(
+    "O=$build" "BOOTSTRAP=$bootstrap" "RELEASE=debian/trixie"
+    "FAB_PATH=$FAB_PATH" "FAB_ARCH=arm64" "BUILDROOT=1" "CHROOT_ONLY=1"
+    "PLAN=$target/core.plan"
+    "COMMON_OVERLAYS=turnkey.d/webmin"
+    "COMMON_CONF=turnkey.d/webmin-theme turnkey.d/webmin-conf-logging turnkey.d/webmin-cats turnkey.d/webmin-cache"
+)
+make -C "$products/core" "${fab_options[@]}" "$build/stamps/root.patched" 2>&1 | tee -a "$workspace/build.log"
+
+root=$build/root.patched
+fab-apply-overlay "$target/overlay" "$root"
+fab-chroot "$root" --script "$target/configure"
+python3 "$buildtasks/bin/rootfs-mounts" check "$root"
+
+version=$(<"$root/etc/turnkey_version")
+[[ $version =~ ^turnkey-core-[a-zA-Z0-9.+~-]+-trixie-arm64$ ]] || fatal "Unexpected guest version: $version"
+image=$version-unkernel.erofs
+mkfs.erofs --quiet -zzstd,6 -L kwroot "$workspace/image.tmp" "$root"
+fsck.erofs "$workspace/image.tmp"
+cp "$build/root.spec" "$workspace/packages.spec"
+mv "$workspace/image.tmp" "$workspace/$image"
+(
+    cd "$workspace"
+    sha256sum "$image" > "$image.sha256"
+)
+printf 'UNKernel guest image: %s/%s\n' "$workspace" "$image"
