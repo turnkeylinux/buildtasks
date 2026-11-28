@@ -230,6 +230,7 @@ while [[ "$1" != "" ]]; do
 done
 
 [[ -n "$appname" ]] || usage "Must give one app name"
+[[ "$appname" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || usage "Invalid app name"
 
 # times to retry taking screenshots
 MAX_RETRIES=15
@@ -415,7 +416,7 @@ else
     fi
     mkdir -p build || build_failed "Unable to prepare the build directory"
     rm -f -- build/product.iso || build_failed "Unable to remove the previous ISO output"
-    if (set -o pipefail; make 2>&1 | tee build/log); then :; else
+    if (set -o pipefail; APP_SOURCE_NAME="$appname" make 2>&1 | tee build/log); then :; else
         build_failed "Build failed..." "$?"
     fi
 

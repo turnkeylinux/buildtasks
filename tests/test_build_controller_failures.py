@@ -14,7 +14,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 class BuildControllerTests(unittest.TestCase):
     def run_controller(self, mode, *, stale=False, clean=0, build=0, writes=True,
                        partial=False, cleanup=0, debug=False, use_existing=False,
-                       log_directory=False, retry_reuse=False, screens=False):
+                       log_directory=False, retry_reuse=False, screens=False, appname="fileserver"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("config", "bin", "fakebin", "profiles", "products/fileserver/build"):
@@ -51,6 +51,7 @@ class BuildControllerTests(unittest.TestCase):
                     f"if [ \"$1\" = clean ]; then "
                     f"if [ -e '{root}/clean-called' ]; then exit {cleanup}; fi; "
                     f"touch '{root}/clean-called'; exit {clean}; fi\n"
+                    f"printf '%s\\n' \"$APP_SOURCE_NAME\" > '{root}/source-name'\n"
                     f"if {{ [ {build} -eq 0 ] && [ {int(writes)} -eq 1 ]; }} || [ {int(partial)} -eq 1 ]; then "
                     f"printf 'fresh\\n' > 'build/{name}'; fi\nexit {build}"
                 ),
@@ -65,6 +66,7 @@ class BuildControllerTests(unittest.TestCase):
             controller = root / f"bt-{mode}"
             shutil.copyfile(SOURCE / f"bt-{mode}", controller)
             env = dict(os.environ, PATH=f"{root}/fakebin:{os.environ['PATH']}")
+            env["APP_SOURCE_NAME"] = "wrong-name"
             env.pop("DEBUG", None)
             env.pop("BT_DEBUG", None)
             if debug:
@@ -76,7 +78,7 @@ class BuildControllerTests(unittest.TestCase):
                 args.append("-s")
                 if use_existing:
                     args.append("-u")
-            args.append("fileserver")
+            args.append(appname)
             if screens:
                 preseed = root / "inithooks.conf"
                 preseed.write_text("APP_DOMAIN=example.invalid\n")
@@ -92,6 +94,7 @@ class BuildControllerTests(unittest.TestCase):
                 ]
             result = subprocess.run(args, env=env, text=True, capture_output=True)
             result.artifact_exists = artifact.exists()
+            result.source_name = (root / "source-name").read_text().strip() if (root / "source-name").exists() else None
             result.deck_calls = (root / "deck-calls").read_text().splitlines() if (root / "deck-calls").exists() else []
             result.podman_calls = (root / "podman-calls").read_text().splitlines() if (root / "podman-calls").exists() else []
             if retry_reuse:
@@ -151,6 +154,7 @@ class BuildControllerTests(unittest.TestCase):
                 result, released, _ = self.run_controller(mode, stale=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(released, "fresh\n")
+                self.assertEqual(result.source_name, "fileserver")
 
     def test_iso_log_failure_stops_release(self):
         for debug in (False, True):
@@ -159,6 +163,14 @@ class BuildControllerTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIsNone(released)
                 self.assertFalse(result.artifact_exists)
+
+    def test_invalid_app_name_stops_before_build(self):
+        for mode in ("iso", "img"):
+            with self.subTest(mode=mode):
+                result, released, calls = self.run_controller(mode, appname="../wrong")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(released)
+                self.assertEqual(calls, "")
 
     def test_explicit_iso_reuse_keeps_existing_product(self):
         result, released, calls = self.run_controller("iso", stale=True, use_existing=True, debug=True)

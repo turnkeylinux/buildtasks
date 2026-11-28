@@ -55,6 +55,7 @@ while [ "$1" != "" ]; do
 done
 
 [ -n "$appname" ] || usage
+[[ "$appname" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || usage
 [ -n "$BT_DEBUG" ] && set -x
 
 REQ_FAB_V=0.8
@@ -184,7 +185,7 @@ if make clean; then :; else
     build_failed "Unable to clean the previous build" "$?"
 fi
 rm -f -- build/product.img.xz || build_failed "Unable to remove the previous IMG output"
-if make; then :; else
+if APP_SOURCE_NAME="$appname" make; then :; else
     build_failed "Build failed..." "$?"
 fi
 
