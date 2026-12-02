@@ -30,6 +30,7 @@ Options::
                           Outputs are kept in a new private build directory.
                           This path is for testing and cannot be published.
     --compression      - archive compression, gzip (default) or zstd
+    --profile-identity-19.1 - use the 19.1.2 Proxmox profile identity
 
 Environment::
 
@@ -38,11 +39,15 @@ EOF
 exit 1
 }
 
+unset profile_identity_191
 compression=gzip
 while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h )  usage;;
         --publish)   publish="yes";;
+        --profile-identity-19.1)
+            [ -z "$profile_identity_191" ] || fatal "duplicate profile identity option"
+            profile_identity_191=yes;;
         --rootfs)
             [ "$#" -ge 2 ] && [ -n "$2" ] || fatal "--rootfs requires a path"
             [ -z "$input_rootfs" ] || fatal "--rootfs may be supplied only once"
@@ -60,6 +65,7 @@ done
 
 [ -n "$appver" ] || usage
 [ -z "$input_rootfs" ] || [ "$publish" != "yes" ] || fatal "--rootfs cannot be published"
+[ -z "$profile_identity_191" ] || [ -z "$input_rootfs" ] || fatal "profile identity requires ISO input"
 case "$compression" in
     gzip) archive_extension=gz; tar_compression=(-z) ;;
     zstd)
@@ -83,6 +89,10 @@ fi
 
 parsed_appname_version=$($BT/bin/parse-appname-version $appver)
 read appname appversion codename arch <<< "$parsed_appname_version"
+if [ -n "$profile_identity_191" ]; then
+    [ "$appversion" = 19.1 ] && [ "$codename" = trixie ] && [ "$arch" = amd64 ] \
+        || fatal "profile identity requires 19.1 trixie amd64"
+fi
 export BT_VERSION=${appversion}-${codename}-${arch}
 export RELEASE="debian/$codename"
 
@@ -158,6 +168,13 @@ else
     "$BT/bin/iso-verify" "$BT_ISOS" "$BT_VERSION" "$appname"
     cd "$O"
     tklpatch-extract-iso "$BT_ISOS/$isofile"
+fi
+if [ -n "$profile_identity_191" ]; then
+    version_file="$rootfs/etc/turnkey_version"
+    [ -f "$version_file" ] && [ ! -L "$version_file" ] || fatal "invalid source identity file"
+    printf 'turnkey-%s-19.1-trixie-amd64\n' "$appname" | cmp -s - "$version_file" \
+        || fatal "unexpected source identity"
+    printf 'turnkey-%s-19.1.2-trixie-amd64\n' "$appname" > "$version_file"
 fi
 [[ "$appversion" == *"rc"* ]] && "$BT/bin/upgrade-pkgs" "$rootfs"
 

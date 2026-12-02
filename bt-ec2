@@ -40,6 +40,7 @@ Options::
                           with --publish &/or --marketplace &/or --copy)
     --local-device=     - populate a controller-owned, pre-attached whole disk;
                           requires --testing; no AWS lifecycle/publication
+    --profile-identity-19.1 - use the 19.1.10 EC2 profile identity
     --pvmshim           - apply paravirtual shim so snapshot is pvm compat.
     --pvmregister       - register pvm-virtualized snapshot, too
 
@@ -51,7 +52,7 @@ EOF
 }
 
 ARGS=("$@")
-unset force secupdates all_updates increment testing local_device pvmshim appver
+unset force secupdates all_updates increment testing local_device pvmshim appver profile_identity_191
 ebs_opts=()
 while [[ $# -ne 0 ]]; do
     case $1 in
@@ -67,6 +68,8 @@ while [[ $# -ne 0 ]]; do
         --local-device=*) [[ -z "$local_device" ]] || fatal "duplicate --local-device";
                           local_device=${1#*=};
                           [[ -n "$local_device" ]] || fatal "empty local device";;
+        --profile-identity-19.1) [[ -z "$profile_identity_191" ]] || fatal "duplicate profile identity option";
+                          profile_identity_191=yes;;
         --pvmshim)      pvmshim="yes";;
         --pvmregister)  ebs_opts+=("$1");;
         -*)             fatal "unknown option: $1";;
@@ -158,6 +161,10 @@ fi
 [[ -n "$local_device" ]] || "$BT/bin/aws-setup"
 
 read -r appname appversion codename arch <<< "$(turnkey-version -s "$appver" -a)"
+if [[ -n "$profile_identity_191" ]]; then
+    [[ "$appversion" == 19.1 && "$codename" == trixie && "$arch" == amd64 && -z "$increment" ]] \
+        || fatal "profile identity requires 19.1 trixie amd64 without --increment"
+fi
 
 # if non stable version, ensure that --marketplace and --copy switches are
 # ignored, unless --force is set
@@ -236,6 +243,15 @@ function _cleanup() {
 }
 
 trap _cleanup INT TERM EXIT
+
+if [[ -n "$profile_identity_191" ]]; then
+    version_file="$rootfs/etc/turnkey_version"
+    [[ -f "$version_file" && ! -L "$version_file" ]] || fatal "invalid source identity file"
+    printf 'turnkey-%s-19.1-trixie-amd64\n' "$appname" | cmp -s - "$version_file" \
+        || fatal "unexpected source identity"
+    printf 'turnkey-%s-19.1.10-trixie-amd64\n' "$appname" > "$version_file"
+fi
+
 
 mount --bind --make-rslave /proc "$rootfs/proc"
 mount --bind --make-rslave /sys "$rootfs/sys"
