@@ -220,6 +220,7 @@ elif [[ "$squid" == "$proxy" ]] && [[ -f "$rootfs/_proxy_backup" ]]; then
 fi
 
 function _cleanup() {
+    umount -l "$rootfs/dev/pts" 2>/dev/null || true
     umount -l "$rootfs/dev" || true
     umount -l "$rootfs/sys" || true
     umount -l "$rootfs/proc" || true
@@ -238,7 +239,29 @@ trap _cleanup INT TERM EXIT
 
 mount --bind --make-rslave /proc "$rootfs/proc"
 mount --bind --make-rslave /sys "$rootfs/sys"
-mount --bind --make-rslave /dev "$rootfs/dev"
+if [[ -n "$local_device" ]]; then
+    # Package maintainer scripts must not see or write the builder's disks.
+    mount -t tmpfs -o mode=755,nosuid tmpfs "$rootfs/dev"
+    for spec in 'null 1 3' 'zero 1 5' 'random 1 8' 'urandom 1 9' 'tty 5 0'; do
+        read -r devname major minor <<< "$spec"
+        mknod -m 666 "$rootfs/dev/$devname" c "$major" "$minor"
+    done
+    mkdir -p "$rootfs/dev/pts" "$rootfs/dev/shm"
+    mount -t devpts -o ptmxmode=0666 devpts "$rootfs/dev/pts"
+    ln -s pts/ptmx "$rootfs/dev/ptmx"
+    ln -s /proc/self/fd "$rootfs/dev/fd"
+    ln -s /proc/self/fd/0 "$rootfs/dev/stdin"
+    ln -s /proc/self/fd/1 "$rootfs/dev/stdout"
+    ln -s /proc/self/fd/2 "$rootfs/dev/stderr"
+    # This marker crosses tklpatch's chroot boundary and is never packaged.
+    [[ ! -e "$rootfs/run/turnkey-local-ec2-conversion" ]] || fatal "local conversion marker already exists"
+    mkdir -p "$rootfs/run"
+    : > "$rootfs/run/turnkey-local-ec2-conversion"
+    printf '%s\n' 'grub-pc grub-pc/install_devices multiselect' \
+        'grub-pc grub-pc/install_devices_empty boolean true' | chroot "$rootfs" debconf-set-selections
+else
+    mount --bind --make-rslave /dev "$rootfs/dev"
+fi
 
 "$BT/bin/purge-pkgs" "$rootfs"
 
@@ -255,6 +278,10 @@ if [[ "$pvmshim" == "yes" ]]; then
     tklpatch-apply "$rootfs" "$BT/patches/ec2-pvmshim"
 fi
 
+if [[ -n "$local_device" ]]; then
+    rm "$rootfs/run/turnkey-local-ec2-conversion"
+    umount "$rootfs/dev/pts"
+fi
 umount -l "$rootfs/dev" || true
 umount -l "$rootfs/sys" || true
 umount -l "$rootfs/proc" || true

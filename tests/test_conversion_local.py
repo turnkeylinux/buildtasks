@@ -79,15 +79,16 @@ case "$name" in
  grep|netstat) exit 1 ;;
  tklpatch-extract-iso) mkdir -p turnkey-prestashop-19.0-trixie-amd64.rootfs/{dev,sys,proc} ;;
  generate-buildenv) echo fixture-buildenv ;;
+ chroot) cat > "$CALLS.preseed" ;;
  ebs_populate.py) if [[ ${FAIL_DEVICE_CHECK:-} == 1 && $1 == --check-device ]]; then echo UNSUPPORTED_DEVICE_TYPE >&2; exit 42; fi ;;
  aws-setup|ec2-setup|ebs.py) echo AWS_LIFECYCLE_MUST_NOT_RUN >&2; exit 99 ;;
 esac
 '''
-            for name in ('git','turnkey-version','dpkg','grep','netstat','mount','umount','tklpatch-extract-iso','tklpatch-apply'):
+            for name in ('git','turnkey-version','dpkg','grep','netstat','mount','umount','mknod','chroot','tklpatch-extract-iso','tklpatch-apply'):
                 path=fakebin/name; path.write_text(stub); path.chmod(0o755)
             for name in ('iso-download','iso-verify','purge-pkgs','rootfs-cleanup','aptconf-tag','build-tag','generate-buildenv','aws-setup','ec2-setup','ec2/ebs_populate.py','ec2/ebs.py'):
                 path=bt/'bin'/name; path.write_text(stub); path.chmod(0o755)
-            env=dict(os.environ,PATH=str(fakebin)+':'+os.environ['PATH'],CALLS=str(calls))
+            env=dict(os.environ,PATH=str(fakebin)+':'+os.environ['PATH'],CALLS=str(calls),BT_DEBUG='1')
             result=subprocess.run(['bash','-e',str(script),'--testing','--local-device='+str(device),'prestashop-19.0-trixie-amd64'],env=env,capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
             lines=calls.read_text().splitlines()
@@ -98,12 +99,46 @@ esac
             extract=next(i for i,line in enumerate(lines) if line.startswith('tklpatch-extract-iso '))
             self.assertLess(lines.index(check),extract)
             self.assertGreater(lines.index(populate),extract)
+            self.assertTrue(any(line.startswith('mount -t tmpfs ') for line in lines))
+            self.assertFalse(any(line.startswith('mount --bind --make-rslave /dev ') for line in lines))
+            self.assertTrue(any(line.startswith('chroot ') and line.endswith('debconf-set-selections') for line in lines))
+            self.assertEqual(Path(str(calls) + '.preseed').read_text(),
+                             'grub-pc grub-pc/install_devices multiselect\ngrub-pc grub-pc/install_devices_empty boolean true\n')
+            dev = root/'builds/ec2/turnkey-prestashop-19.0-trixie-amd64.rootfs/dev'
+            self.assertEqual(os.readlink(dev/'stdin'), '/proc/self/fd/0')
+            self.assertEqual(os.readlink(dev/'fd'), '/proc/self/fd')
+            self.assertFalse((root/'builds/ec2/turnkey-prestashop-19.0-trixie-amd64.rootfs/run/turnkey-local-ec2-conversion').exists())
             self.assertFalse(any(line.startswith(('aws-setup ','ec2-setup ','ebs.py ')) for line in lines))
             calls.write_text('')
             result=subprocess.run(['bash','-e',str(script),'--testing','--local-device='+str(device),'prestashop-19.0-trixie-amd64'],env=dict(env,FAIL_DEVICE_CHECK='1'),capture_output=True,text=True)
             self.assertEqual(result.returncode,42)
             self.assertIn('UNSUPPORTED_DEVICE_TYPE',result.stderr)
             self.assertEqual(calls.read_text().splitlines(),[check])
+
+
+    def test_cloud_patch_skips_disk_selection_only_for_local_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'marker'
+            calls = root / 'calls'
+            script = root / 'conf'
+            source = (ROOT / 'patches/cloud/conf').read_text()
+            script.write_text(source.replace('/run/turnkey-local-ec2-conversion', str(marker)))
+            for name in ('apt-get', 'cp', 'sed', 'debconf-set-selections', 'find'):
+                path = root / name
+                path.write_text('#!/bin/bash\nprintf "%s\\n" "$(basename "$0") $*" >> "$CALLS"\n'
+                                'if [[ $(basename "$0") == find ]]; then echo /dev/xvda; fi\n')
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], CALLS=str(calls))
+            marker.touch()
+            subprocess.run(['bash', str(script)], env=env, check=True, capture_output=True)
+            self.assertNotIn('find ', calls.read_text())
+            self.assertNotIn('debconf-set-selections', calls.read_text())
+            marker.unlink()
+            calls.write_text('')
+            subprocess.run(['bash', str(script)], env=env, check=True, capture_output=True)
+            self.assertIn('find /dev', calls.read_text())
+            self.assertIn('debconf-set-selections', calls.read_text())
 
 
 

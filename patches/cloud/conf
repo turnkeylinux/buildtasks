@@ -27,6 +27,12 @@ sed -i "/eth1/ s|^#||" /etc/network/interfaces
 # redirect inithook output (preseeded headless deployment)
 sed -i '/REDIRECT_OUTPUT/ s/=.*/=true/g' /etc/default/inithooks
 
+# The local conversion has no host disks in /dev. Population installs GRUB
+# on the validated destination after the filesystem is copied.
+if [[ -e /run/turnkey-local-ec2-conversion ]]; then
+    exit 0
+fi
+
 # ensure grub is correctly configured
 bootdisk=$(find /dev -type b -name "*da")
 disks=$(wc -l <<<"$bootdisk")
