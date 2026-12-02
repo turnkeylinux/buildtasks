@@ -70,6 +70,23 @@ class DirectContainerTest(unittest.TestCase):
         self.assertFalse(list((self.base / 'builds/container').glob('direct-*/*.rootfs')))
         self.assertTrue((self.root / 'etc/data').is_file())
 
+    @unittest.skipUnless(shutil.which('zstd'), 'requires zstd')
+    def test_zstd_template_preserves_files_and_pax_attributes(self):
+        result = self.run_bt('--compression', 'zstd', '--rootfs', self.root,
+                             'core-19.0.5-trixie-amd64')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output, = (self.base / 'builds/container').glob('direct-*/*.tar.zst')
+        tar = subprocess.check_output(['zstd', '-qdc', str(output)])
+        with tempfile.TemporaryFile() as data:
+            data.write(tar)
+            data.seek(0)
+            with tarfile.open(fileobj=data, mode='r:') as archive:
+                self.assertEqual(archive.extractfile('./etc/data').read(), b'original\n')
+                self.assertEqual(archive.getmember('./etc/data').pax_headers.get(
+                    'SCHILY.xattr.user.turnkey-qa'), 'preserved')
+        for suffix in ('.sha256', '.sha512', '.buildenv'):
+            self.assertTrue(Path(str(output) + suffix).is_file())
+
     @unittest.skipUnless(os.environ.get('QA_CAPABILITY_TESTS') == '1',
                          'requires file capability support and setcap')
     def test_file_capability_survives_archive_and_pve_style_extraction(self):

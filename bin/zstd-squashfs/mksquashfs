@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fab invokes mksquashfs both through MKSQUASHFS and by name for the overlay.
+exec /usr/bin/mksquashfs "$@" -comp zstd -Xcompression-level 12 -processors 2

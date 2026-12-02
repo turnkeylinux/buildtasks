@@ -17,7 +17,7 @@ info() { echo "INFO [$APP]: $*"; }
 
 usage() {
     cat<<EOF
-Syntax: $APP [--publish | -u] [-n] [-s] appname
+Syntax: $APP [--publish | -u] [-n] [-s] [--compression zstd] appname
 Builds appliance appname (e.g., core) ISO
 
 Arguments::
@@ -33,6 +33,7 @@ Options::
     -s|--skip-setup     - skip the inital setup step
     -a|--arch ARCH      - set architecture to build - amd64 or arm64
                           (default: host arch)
+    --compression zstd  - use Zstandard for the ISO live filesystem
     --publish           - publish iso, release files and tklbam profile,
                           incompatible with -u|--use-existing and
                           -s|--skip-setup
@@ -198,6 +199,7 @@ export WEBDRIVER_CONNECT_TIMEOUT=${WEBDRIVER_CONNECT_TIMEOUT:-5}
 ARGS="$*"
 arch=$(dpkg --print-architecture)
 unset no_screens use_existing appname skip_setup TKL_CODENAME
+unset live_compression
 while [[ "$1" != "" ]]; do
     case $1 in
         --help|-h)
@@ -205,6 +207,10 @@ while [[ "$1" != "" ]]; do
             ;;
         --publish)
             publish="yes";;
+        --compression)
+            [[ "${2:-}" == zstd ]] || fatal "--compression requires zstd"
+            live_compression=$2
+            shift;;
         -n|--no-screens)
             no_screens="true";;
         -s|--skip-setup)
@@ -231,6 +237,7 @@ done
 
 [[ -n "$appname" ]] || usage "Must give one app name"
 [[ "$appname" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || usage "Invalid app name"
+[[ -z "$live_compression" || -z "$use_existing" ]] || fatal "--compression requires a new ISO build"
 
 # times to retry taking screenshots
 MAX_RETRIES=15
@@ -416,7 +423,14 @@ else
     fi
     mkdir -p build || build_failed "Unable to prepare the build directory"
     rm -f -- build/product.iso || build_failed "Unable to remove the previous ISO output"
-    if (set -o pipefail; APP_SOURCE_NAME="$appname" make 2>&1 | tee build/log); then :; else
+    make_options=()
+    make_path=$PATH
+    if [[ "$live_compression" == zstd ]]; then
+        [[ -x "$BT/bin/zstd-squashfs/mksquashfs" ]] || fatal "Zstandard SquashFS helper is missing"
+        make_path="$BT/bin/zstd-squashfs:$PATH"
+        make_options+=('MKSQUASHFS=mksquashfs')
+    fi
+    if (set -o pipefail; PATH="$make_path" APP_SOURCE_NAME="$appname" make "${make_options[@]}" 2>&1 | tee build/log); then :; else
         build_failed "Build failed..." "$?"
     fi
 

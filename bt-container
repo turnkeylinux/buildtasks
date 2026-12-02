@@ -15,7 +15,7 @@ info() { echo "INFO [$(basename $0)]: $@"; }
 
 usage() {
 cat<<EOF
-Syntax: $(basename $0) [--publish | --rootfs PATH] appname-version
+Syntax: $(basename $0) [--publish | --rootfs PATH] [--compression gzip|zstd] appname-version
 Converts appliance appname-version to container template
 
 Arguments::
@@ -29,6 +29,7 @@ Options::
                           TKLDev root filesystem without creating an ISO.
                           Outputs are kept in a new private build directory.
                           This path is for testing and cannot be published.
+    --compression      - archive compression, gzip (default) or zstd
 
 Environment::
 
@@ -37,6 +38,7 @@ EOF
 exit 1
 }
 
+compression=gzip
 while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h )  usage;;
@@ -46,6 +48,10 @@ while [ "$#" -gt 0 ]; do
             [ -z "$input_rootfs" ] || fatal "--rootfs may be supplied only once"
             input_rootfs=$2
             shift;;
+        --compression)
+            [ "$#" -ge 2 ] || fatal "--compression requires gzip or zstd"
+            compression=$2
+            shift;;
         -*) fatal "Unknown option: $1";;
         *)           if [ -n "$appver" ]; then usage; else appver=$1; fi ;;
     esac
@@ -54,6 +60,14 @@ done
 
 [ -n "$appver" ] || usage
 [ -z "$input_rootfs" ] || [ "$publish" != "yes" ] || fatal "--rootfs cannot be published"
+case "$compression" in
+    gzip) archive_extension=gz; tar_compression=(-z) ;;
+    zstd)
+        command -v zstd >/dev/null || fatal "Zstandard compression requires zstd"
+        archive_extension=zst
+        tar_compression=(--use-compress-program='zstd -T2 -12') ;;
+    *) fatal "Unsupported compression: $compression" ;;
+esac
 [ -n "$BT_DEBUG" ] && set -x
 
 export BT=$(dirname $(readlink -f $0))
@@ -157,34 +171,35 @@ tklpatch-apply "$rootfs" "$BT/patches/container"
 
 # bundle proxmox tarball using stupid naming convention
 stupidname="${debianversion}-turnkey-${appname}_${appversion}-1_${arch}"
+archive="$stupidname.tar.$archive_extension"
 if [ -n "$input_rootfs" ]; then
     python3 "$BT/bin/rootfs-mounts" unmount "$rootfs" || fatal "Unable to unmount workspace mounts"
     python3 "$BT/bin/rootfs-mounts" check "$rootfs" || fatal "Unmount the listed workspace mounts before retrying"
 fi
 # remove postfix sockets to stop tar whinging
 find "$rootfs/var/spool/postfix/" -type s -delete
-info "creating Proxmox container build ($stupidname.tar.gz)"
-tar --xattrs -C "$rootfs" -zcf "$stupidname.tar.gz" .
+info "creating Proxmox container build ($archive)"
+tar --xattrs -C "$rootfs" "${tar_compression[@]}" -cf "$archive" .
 
 if [ -n "$input_rootfs" ]; then
     # A local QA artifact has checksums, not a release signature or ISO lineage.
-    sha256sum "$stupidname.tar.gz" > "$stupidname.tar.gz.sha256"
-    sha512sum "$stupidname.tar.gz" > "$stupidname.tar.gz.sha512"
+    sha256sum "$archive" > "$archive.sha256"
+    sha512sum "$archive" > "$archive.sha512"
     printf 'input: direct root filesystem\ninput path: %s\ninput TurnKey version: %s\nsource revision: not verified by bt-container\n' \
-        "$input_rootfs" "$input_version" > "$O/$stupidname.tar.gz.buildenv"
-    info "Local test artifact: $O/$stupidname.tar.gz"
+        "$input_rootfs" "$input_version" > "$O/$archive.buildenv"
+    info "Local test artifact: $O/$archive"
 else
-    "$BT/bin/generate-signature" "$O/$stupidname.tar.gz"
-    "$BT/bin/generate-buildenv" container "$BT_ISOS/$isofile.hash" > "$O/$stupidname.tar.gz.buildenv"
+    "$BT/bin/generate-signature" "$O/$archive"
+    "$BT/bin/generate-buildenv" container "$BT_ISOS/$isofile.hash" > "$O/$archive.buildenv"
 fi
 
 # publish if specified
 if [ "$publish" == "yes" ]; then
     export PUBLISH_DEST=${BT_PUBLISH_IMGS}/proxmox/
-    $BT/bin/publish-files $O/$stupidname.tar.gz
+    "$BT/bin/publish-files" "$O/$archive"
 
     export PUBLISH_DEST=${BT_PUBLISH_META}/
-    $BT/bin/publish-files $O/$stupidname.{tar.gz.hash,tar.gz.buildenv}
+    "$BT/bin/publish-files" "$O/$archive.hash" "$O/$archive.buildenv"
 fi
 
 if [ -z "$input_rootfs" ] && [ -z "$BT_DEBUG" ] && ! (mount | grep -q "$(basename "$rootfs")"); then
