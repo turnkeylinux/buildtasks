@@ -11,10 +11,25 @@ chmod +x "$invokercd"
 trap 'rm $invokercd; dpkg-divert --local --rename --remove $invokercd' INT TERM EXIT
 
 for actionfile in /etc/cron-apt/action.d/*; do
-    while read -r aptcmd; do
-        aptcmd="$(echo "$aptcmd" | sed "s|-q||")"
-        aptcmd="$(echo "$aptcmd" | sed "s|-o quiet=.*||")"
-        DEBIAN_FRONTEND=noninteractive apt-get "$aptcmd"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        read -r -a words <<< "$line"
+        [[ ${#words[@]} -gt 0 && ${words[0]} != \#* ]] || continue
+        aptcmd=()
+        for ((i=0; i<${#words[@]}; i++)); do
+            case "${words[i]}" in
+                -q|-qq|-q=*|--quiet|--quiet=*) continue ;;
+                -o)
+                    if [[ ${words[i+1]:-} == quiet=* ]]; then
+                        ((i+=1))
+                        continue
+                    fi
+                    ;;
+                -oquiet=*) continue ;;
+            esac
+            aptcmd+=("${words[i]}")
+        done
+        [[ ${#aptcmd[@]} -gt 0 ]] || continue
+        DEBIAN_FRONTEND=noninteractive apt-get "${aptcmd[@]}"
     done < "$actionfile"
 done
 
